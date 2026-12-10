@@ -1665,6 +1665,35 @@ namespace
         NotifyStreamDeckDspValue(target, "RvrbTime", msg.floatArg);
     }
 
+    // /DSP_xxx/MstInLvl <float 0..1>  — Altiverb input level fader, converted to dB.
+    // Piecewise mapping measured in Bidule:
+    //   0..0.25    cubic  : -144 .. -12 dB
+    //   0.25..0.5  linear : 48 dB/unit
+    //   0.5..0.75  linear : 24 dB/unit
+    //   0.75..1    linear : 72 dB/unit (up to +24 dB)
+    float MstInLvlToDb(float x)
+    {
+        if (!(x > 0.0f)) return -144.0f;
+        if (x >= 1.0f)   return 24.0f;
+        if (x <= 0.25f)
+        {
+            float t = 1.0f - 4.0f * x;
+            return -12.0f - 132.0f * t * t * t;
+        }
+        if (x <= 0.5f)  return (x - 0.5f) * 48.0f;
+        if (x <= 0.75f) return (x - 0.5f) * 24.0f;
+        return 6.0f + (x - 0.75f) * 72.0f;
+    }
+
+    void OnMstInLvl(const std::string& target, const OscMessage& msg)
+    {
+        if (!msg.hasFloat)
+            return;
+        float db = MstInLvlToDb(msg.floatArg);
+        printf("[OSC] MstInLvl from %s: %.4f -> %.2f dB\n", target.c_str(), msg.floatArg, db);
+        NotifyStreamDeckDspValue(target, "MstInLvl", db);
+    }
+
     // /DSP_xxx/Level <float>  — real-time audio meter (port 5001), throttled to 50 ms.
     void OnAudioLevel(const std::string& target, const OscMessage& msg)
     {
@@ -1738,6 +1767,7 @@ namespace
     const std::vector<OscCommand> g_dspCommands = {
         { "IR_Autom", &OnIrAutom },
         { "RvrbTime", &OnRvrbTime },
+        { "MstInLvl", &OnMstInLvl },
         { "Empty_profile", &OnEmptyProfile },
         // Add more DSP parameter commands here.
     };

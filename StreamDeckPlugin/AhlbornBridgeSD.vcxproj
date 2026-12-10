@@ -100,6 +100,7 @@
   <ItemGroup>
     <None Include="AhlbornBridgeSD.iss" />
     <None Include="build-organloaded-profile.ps1" />
+    <None Include="com.ahlbornbridge.organ.sdPlugin\layouts\gauge.json" />
     <None Include="com.ahlbornbridge.organ.sdPlugin\manifest.json" />
     <None Include="com.ahlbornbridge.organ.sdPlugin\property_inspector.html" />
     <None Include="extract-churches.ps1" />

@@ -41,7 +41,7 @@ function Get-StreamDeckExecutablePath {
 
 function Get-InnoSetupCompilerPath {
     foreach ($candidate in @(
-        "$env:ProgramFiles(x86)\Inno Setup 6\ISCC.exe",
+        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
         "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
     )) {
         if ($candidate -and (Test-Path $candidate)) {
@@ -75,6 +75,14 @@ function Copy-PluginPackage {
     $irThumbs = Join-Path $SourceBase 'IR_thumbnails'
     if (Test-Path $irThumbs) {
         Copy-Item $irThumbs (Join-Path $DestinationRoot 'IR_thumbnails') -Recurse -Force
+    }
+
+    # Copy the custom Encoder layout(s) (e.g. layouts\gauge.json) so the Gauge
+    # Dial action renders its SVG via setFeedback instead of the default layout.
+    # Without these the display falls back to the standard Stream Deck rendering.
+    $layouts = Join-Path $SourceBase 'layouts'
+    if (Test-Path $layouts) {
+        Copy-Item $layouts (Join-Path $DestinationRoot 'layouts') -Recurse -Force
     }
 
     # Copy churches.json so the host app can generate the OrganLoaded profile

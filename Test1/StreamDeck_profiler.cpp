@@ -1,6 +1,7 @@
 
 #include "StreamDeck_profiler.h"
 #include "Xml.h"
+#include "Hauptwerk.h"
 
 #include <algorithm>
 #include <mmsystem.h>
@@ -82,6 +83,8 @@ int DeviceTypeFromModel(const std::string& model)
     std::string lower = model;
     for (auto& c : lower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     // Stream Deck SDK device types: 0=Standard, 1=Mini, 2=XL, 3=Mobile.
+    // 5 = internal id for Stream Deck +XL (model 20GBX...), 9x4 keys.
+    if (lower.find("20gbx") != std::string::npos) return 5;
     if (lower.find("mini") != std::string::npos) return 1;
     if (lower.find("xl") != std::string::npos) return 2;
     // Stream Deck Mobile reports its model as "VSD2/WiFi".
@@ -94,6 +97,7 @@ int GetKeysPerPage(int deviceType)
 {
     if (deviceType == 1) return 6;   // Mini 2x3
     if (deviceType == 2) return 32;  // XL 4x8
+    if (deviceType == 5) return 36;  // +XL 9x4
     return 15;                        // Standard / Mobile 3x5
 }
 
@@ -329,6 +333,13 @@ std::string BuildActionJson(const KeyAction& action, const std::string& imageRef
         actionDisplayName = "IR Church";
         pluginVersion = GetInstalledPluginVersion(pluginUUID);
     }
+    else if (action.actionUUID == "com.ahlbornbridge.levelmeter")
+    {
+        pluginUUID = "com.ahlbornbridge.organ";
+        pluginName = "AhlbornBridge";
+        actionDisplayName = "Audio Level Meter";
+        pluginVersion = GetInstalledPluginVersion(pluginUUID);
+    }
     else
     {
         pluginName = action.actionUUID;
@@ -352,6 +363,7 @@ std::string BuildActionJson(const KeyAction& action, const std::string& imageRef
             else safeName += c;
         }
         settings = "{\"organIndex\":" + std::to_string(action.organIndex)
+            + (action.organIndex == 0 ? ",\"currentOrgan\":true" : "")
             + ",\"organName\":\"" + safeName + "\"}";
     }
     else if (action.actionUUID == "com.ahlbornbridge.switch")
@@ -404,6 +416,10 @@ std::string BuildActionJson(const KeyAction& action, const std::string& imageRef
             + "\",\"oscSide\":\"" + escapeJson(action.oscSide)
             + "\",\"oscRear\":\"" + escapeJson(action.oscRear) + "\"}";
     }
+    else if (action.actionUUID == "com.ahlbornbridge.levelmeter")
+    {
+        settings = "{\"meterChannel\":\"" + action.meterChannel + "\"}";
+    }
     else
         settings = "{}";
 
@@ -414,24 +430,52 @@ std::string BuildActionJson(const KeyAction& action, const std::string& imageRef
     std::string states;
     std::string fontSizeStr = std::to_string(action.fontSize);
 
+    if (action.actionUUID == "com.ahlbornbridge.organ.load" && action.organIndex == 0)
+    {
+        // "Current Organ" key: identical to the working mobile "OrganLoaded copy"
+        // profile. The plugin renders the loaded organ name as the title.
+        std::string stateBlock =
+            "{\"FontFamily\":\"\",\"FontSize\":" + fontSizeStr + ",\"FontStyle\":\"\","
+            "\"FontUnderline\":false,\"OutlineThickness\":2,\"ShowTitle\":true,"
+            "\"TitleAlignment\":\"middle\",\"TitleColor\":\"#ffffff\"}";
+        return
+            "{\"ActionID\":\"" + instanceId + "\","
+            "\"LinkedTitle\":true,"
+            "\"Name\":\"Current Organ\","
+            "\"Plugin\":{\"Name\":\"" + pluginName + "\","
+            "\"UUID\":\"" + pluginUUID + "\","
+            "\"Version\":\"" + pluginVersion + "\"},"
+            "\"Resources\":null,"
+            "\"Settings\":{\"currentOrgan\":true},"
+            "\"State\":0,"
+            "\"States\":[" + stateBlock + "," + stateBlock + "],"
+            "\"UUID\":\"com.ahlbornbridge.organ.load\"}";
+    }
+
     if (action.actionUUID == "com.ahlbornbridge.ir")
     {
-        // IR Church: single state, title hidden (plugin renders its own SVG
-        // badge from the thumbnail). An image may still be referenced so the
-        // profile shows the thumbnail before the plugin takes over.
-        std::string imageField = imageRef.empty() ? "" : "\"Image\":\"" + imageRef + "\",";
+        // IR Church: same as mobile "OrganLoaded copy": single state, title
+        // hidden, no static image (the plugin renders the thumbnail badge and
+        // the selection highlight itself), action Name = church name.
         std::string stateBlock =
-            "{" + imageField +
-            "\"FontFamily\":\"\",\"FontSize\":" + fontSizeStr + ",\"FontStyle\":\"\","
+            "{\"FontFamily\":\"\",\"FontSize\":" + fontSizeStr + ",\"FontStyle\":\"\","
             "\"FontUnderline\":false,\"OutlineThickness\":2,\"ShowTitle\":false,"
             "\"TitleAlignment\":\"" + action.titleAlignment + "\","
             "\"TitleColor\":\"" + action.titleColor + "\"}";
         states = "[" + stateBlock + "]";
+        std::string irName;
+        for (char c : action.churchName)
+        {
+            if (c == '"') irName += "\\\"";
+            else if (c == '\\') irName += "\\\\";
+            else irName += c;
+        }
+        if (irName.empty()) irName = actionDisplayName;
 
         return
             "{\"ActionID\":\"" + instanceId + "\","
             "\"LinkedTitle\":true,"
-            "\"Name\":\"" + actionDisplayName + "\","
+            "\"Name\":\"" + irName + "\","
             "\"Plugin\":{\"Name\":\"" + pluginName + "\","
             "\"UUID\":\"" + pluginUUID + "\","
             "\"Version\":\"" + pluginVersion + "\"},"
@@ -530,7 +574,8 @@ std::string BuildPageManifest(const std::string& pageName, int deviceType,
 {
     int rows = 3, cols = 5;
     if (deviceType == 3) { rows = 3; cols = 5; }  // Stream Deck Mobile 5x3 = 15 keys
-    if (deviceType == 4) { rows = 4; cols = 8; }
+    if (deviceType == 2 || deviceType == 4) { rows = 4; cols = 8; }
+    if (deviceType == 5) { rows = 4; cols = 9; }  // Stream Deck +XL 9x4 = 36 keys
     int totalKeys = rows * cols;
 
     std::string actionsJson;
@@ -553,8 +598,40 @@ std::string BuildPageManifest(const std::string& pageName, int deviceType,
 
     std::string actionsValue = actionsJson.empty() ? "null" : "{" + actionsJson + "}";
 
+    // Stream Deck +XL OrganLoaded pages (identified by the Hauptwerk meter):
+    // add the six Hauptwerk encoder displays (0-4 values, 5 organ + mode).
+    std::string encoderController;
+    bool hasHauptwerkMeter = false;
+    bool hasOrganLoadKeys = false;
+    for (const auto& [idx, k] : keys)
+    {
+        if (k.actionUUID == "com.ahlbornbridge.levelmeter" && k.meterChannel == "AUDIO_HAUPTWERK_L")
+            hasHauptwerkMeter = true;
+        if (k.actionUUID == "com.ahlbornbridge.organ.load")
+            hasOrganLoadKeys = true;
+    }
+    // AhlbornBridge XL (organ selection page): six System Status displays
+    // forming one status panel across the touch strip.
+    const char* encName = hasHauptwerkMeter ? "Hauptwerk Display" : "System Status";
+    const char* encUUID = hasHauptwerkMeter ? "com.ahlbornbridge.hwdisplay" : "com.ahlbornbridge.status";
+    if (deviceType == 5 && (hasHauptwerkMeter || hasOrganLoadKeys))
+    {
+        std::string pluginVersion = GetInstalledPluginVersion("com.ahlbornbridge.organ");
+        std::string enc;
+        for (int d = 0; d < 6; ++d)
+        {
+            if (d) enc += ",";
+            enc += "\"" + std::to_string(d) + ",0\":{\"ActionID\":\"" + GuidToLower(GenerateGuid()) + "\","
+                "\"LinkedTitle\":false,\"Name\":\"" + std::string(encName) + "\","
+                "\"Plugin\":{\"Name\":\"AhlbornBridge\",\"UUID\":\"com.ahlbornbridge.organ\",\"Version\":\"" + pluginVersion + "\"},"
+                "\"Resources\":null,\"Settings\":{\"displayIndex\":" + std::to_string(d) + "},"
+                "\"State\":0,\"States\":[{}],\"UUID\":\"" + std::string(encUUID) + "\"}";
+        }
+        encoderController = ",{\"Actions\":{" + enc + "},\"Type\":\"Encoder\"}";
+    }
+
     return
-        "{\"Controllers\":[{\"Actions\":" + actionsValue + ",\"Type\":\"Keypad\"}],"
+        "{\"Controllers\":[{\"Actions\":" + actionsValue + ",\"Type\":\"Keypad\"}" + encoderController + "],"
         "\"Icon\":\"\",\"Name\":\"" + pageName + "\"}";
 }
 
@@ -747,7 +824,8 @@ std::vector<ChurchInfo> LoadChurches()
 }
 
 // Searches ProfilesV3 for an existing .sdProfile whose manifest.json has "Name":"<profileName>"
-std::wstring FindExistingProfile(const std::wstring& rootPath, const std::string& profileName)
+std::wstring FindExistingProfile(const std::wstring& rootPath, const std::string& profileName,
+    const std::string& deviceUuid)
 {
     std::string nameKey = "\"Name\":\"" + profileName + "\"";
     for (const auto& entry : fs::directory_iterator(rootPath))
@@ -756,10 +834,28 @@ std::wstring FindExistingProfile(const std::wstring& rootPath, const std::string
         std::ifstream f(entry.path() / "manifest.json");
         if (!f.is_open()) continue;
         std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        if (content.find(nameKey) != std::string::npos)
-            return entry.path().wstring();
+        if (content.find(nameKey) == std::string::npos) continue;
+        if (!deviceUuid.empty() && ReadDeviceInfo(entry.path()).uuid != deviceUuid) continue;
+        return entry.path().wstring();
     }
     return {};
+}
+
+// Returns one DeviceInfo per distinct device UUID found in ProfilesV3.
+std::vector<DeviceInfo> FindAllDevices(const std::wstring& rootPath)
+{
+    std::vector<DeviceInfo> devices;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(rootPath, ec))
+    {
+        if (!entry.is_directory() || entry.path().extension() != L".sdProfile") continue;
+        DeviceInfo info = ReadDeviceInfo(entry.path());
+        if (info.model.empty() || info.uuid.empty()) continue;
+        bool known = std::any_of(devices.begin(), devices.end(),
+            [&](const DeviceInfo& d) { return d.uuid == info.uuid; });
+        if (!known) devices.push_back(info);
+    }
+    return devices;
 }
 
 // Writes the page folders (with images + page manifests) and the top-level
@@ -887,6 +983,20 @@ bool CreateStreamDeckProfile(const std::string& profileName, int deviceType,
 
     if (deviceType < 0)
         deviceType = DeviceTypeFromModel(device.model);
+    return CreateStreamDeckProfileForDevice(profileName, device, deviceType, keys);
+}
+
+bool CreateStreamDeckProfileForDevice(const std::string& profileName, const DeviceInfo& device,
+    int deviceType, const std::map<int, KeyAction>& keys)
+{
+    CoInitialize(nullptr);
+
+    std::wstring rootPath = GetProfilesRootPath();
+    if (rootPath.empty() || device.model.empty())
+        return false;
+
+    if (deviceType < 0)
+        deviceType = DeviceTypeFromModel(device.model);
     std::cout << "Device model: " << device.model << "  ->  deviceType=" << deviceType << "\n";
 
     // Calculate keys per page and number of pages needed
@@ -899,7 +1009,7 @@ bool CreateStreamDeckProfile(const std::string& profileName, int deviceType,
         << ", pages: " << numPages << "\n";
 
     // Check if a profile with the same name already exists
-    std::wstring profileFolder = FindExistingProfile(rootPath, profileName);
+    std::wstring profileFolder = FindExistingProfile(rootPath, profileName, device.uuid);
     bool updating = !profileFolder.empty();
 
     std::wstring profilesDir;
@@ -1010,6 +1120,19 @@ bool CreateStreamDeckProfileFromSettings()
         keys[i] = key;
     }
 
+    // Stream Deck +XL (9x4): only the plugin-bundled "AhlbornBridge XL" package
+    // is generated; Stream Deck imports it. No bridge-owned copy in ProfilesV3.
+    std::wstring rootPath = GetProfilesRootPath();
+    if (!rootPath.empty())
+    {
+        for (const DeviceInfo& d : FindAllDevices(rootPath))
+        {
+            if (DeviceTypeFromModel(d.model) != 5) continue;
+            CreateStreamDeckPluginProfile("AhlbornBridge XL", keys, 5);
+            break;
+        }
+    }
+
     return CreateStreamDeckPluginProfile("AhlbornBridge", keys);
 }
 
@@ -1050,7 +1173,16 @@ bool CreateStreamDeckSwitchesProfile()
         keys[i] = key;
     }
 
-    return CreateStreamDeckProfile("AhlbornBridge Switches", -1, keys);
+    // Not used on Stream Deck +XL: target the first non-+XL device only.
+    std::wstring rootPath = GetProfilesRootPath();
+    if (rootPath.empty()) return false;
+    for (const DeviceInfo& d : FindAllDevices(rootPath))
+    {
+        if (DeviceTypeFromModel(d.model) == 5) continue;
+        return CreateStreamDeckProfileForDevice("AhlbornBridge Switches", d, -1, keys);
+    }
+    printf("CreateStreamDeckSwitchesProfile: no non-+XL Stream Deck device found.\n");
+    return false;
 }
 
 // Zips the CONTENTS of 'srcDir' (its files/subfolders at the archive root, not
@@ -1139,7 +1271,7 @@ static bool ZipFolderContents(const std::wstring& srcDir, const std::wstring& zi
 // plugin-bundled <profileName>.streamDeckProfile inside the installed plugin
 // folder. This is the ONLY profile format the switchToProfile API can activate.
 bool CreateStreamDeckPluginProfile(const std::string& profileName,
-    const std::map<int, KeyAction>& keys)
+    const std::map<int, KeyAction>& keys, int targetDeviceType)
 {
     CoInitialize(nullptr);
 
@@ -1152,7 +1284,12 @@ bool CreateStreamDeckPluginProfile(const std::string& profileName,
 
     // Device info is still required so the bundled profile's manifest carries a
     // valid Model/UUID; switchToProfile matches by profile Name + DeviceType.
-    DeviceInfo device = FindFirstDevice(rootPath);
+    // Mobile (3) packages fall back to the first device; others need a match.
+    DeviceInfo device = (targetDeviceType == 3) ? FindFirstDevice(rootPath) : DeviceInfo{};
+    for (const DeviceInfo& d : FindAllDevices(rootPath))
+    {
+        if (DeviceTypeFromModel(d.model) == targetDeviceType) { device = d; break; }
+    }
     if (device.model.empty())
     {
         std::cerr << "CreateStreamDeckPluginProfile: no Stream Deck device found.\n";
@@ -1240,6 +1377,10 @@ bool CreateStreamDeckPluginProfile(const std::string& profileName,
 // an outer package.json + nested Profiles/<GUID>.sdProfile layout and a
 // Controllers/Actions page format), so we ship the known-good exported file and
 // just copy it into the installed plugin folder.
+static bool BuildOrganLoadedForDevice(const DeviceInfo& device, int deviceType,
+    const std::vector<ChurchInfo>& churches, const std::string& thumbsDir,
+    const std::string& iconsDir);
+
 bool CreateStreamDeckOrganLoadedProfile()
 {
     // Diagnostic log so first-install failures on other PCs can be traced.
@@ -1272,19 +1413,43 @@ bool CreateStreamDeckOrganLoadedProfile()
         + L"\\Elgato\\StreamDeck\\Plugins\\com.ahlbornbridge.organ.sdPlugin\\IR_thumbnails\\";
     std::string thumbsDir(thumbsDirW.begin(), thumbsDirW.end());
 
-    // Determine the device grid so we can place the Current Organ button at
-    // slot 0 of EVERY page and pad the final page with black fillers. This is
-    // the layout that works reliably on Stream Deck Mobile.
     std::wstring rootPath = GetProfilesRootPath();
-    DeviceInfo device = FindFirstDevice(rootPath);
     log("Profiles root: " + std::string(rootPath.begin(), rootPath.end()));
-    log("Device model: '" + device.model + "'  uuid: '" + device.uuid + "'");
-    if (device.model.empty())
+    std::vector<DeviceInfo> devices = FindAllDevices(rootPath);
+    if (devices.empty())
+    {
         log("WARNING: no Stream Deck device found. CreateStreamDeckProfile will fail.");
-    int deviceType = DeviceTypeFromModel(device.model);
+        return false;
+    }
+
+    std::wstring iconsDirW = std::wstring(appData) + L"\\AhlbornBridge2\\Icons\\";
+    std::string iconsDir(iconsDirW.begin(), iconsDirW.end());
+
+    bool allOk = true;
+    for (const DeviceInfo& device : devices)
+    {
+        log("Device model: '" + device.model + "'  uuid: '" + device.uuid + "'");
+        int deviceType = DeviceTypeFromModel(device.model);
+        bool ok = BuildOrganLoadedForDevice(device, deviceType, churches, thumbsDir, iconsDir);
+        log(std::string("CreateStreamDeckProfile returned: ") + (ok ? "SUCCESS" : "FAILED"));
+        if (!ok) allOk = false;
+    }
+    return allOk;
+}
+
+// Builds the OrganLoaded key map for a single device and writes the profile.
+// Every page starts with the Current Organ button in slot 0. On Stream Deck
+// +XL (9x4) churches only use the first 3 rows; the bottom row holds fixed
+// controls (level meters, EQ, compressor, home, prev, next).
+static bool BuildOrganLoadedForDevice(const DeviceInfo& device, int deviceType,
+    const std::vector<ChurchInfo>& churches, const std::string& thumbsDir,
+    const std::string& iconsDir)
+{
     int keysPerPage = GetKeysPerPage(deviceType);
     if (keysPerPage < 2) keysPerPage = 15;
-    int churchesPerPage = keysPerPage - 1;  // slot 0 is the organ button
+    const bool isPlusXL = (deviceType == 5);
+    const int fixedRowStart = isPlusXL ? 27 : keysPerPage;  // keys 28..36 (1-based)
+    int churchesPerPage = fixedRowStart - 1;  // slot 0 is the organ button
 
     // Current Organ (unload) button template.
     KeyAction organTemplate;
@@ -1307,8 +1472,8 @@ bool CreateStreamDeckOrganLoadedProfile()
         // Slot 0: Current Organ button.
         keys[base] = organTemplate;
 
-        // Slots 1..keysPerPage-1: churches then fillers.
-        for (int s = 1; s < keysPerPage; ++s)
+        // Slots 1..fixedRowStart-1: churches then fillers.
+        for (int s = 1; s < fixedRowStart; ++s)
         {
             KeyAction key;
             key.actionUUID = "com.ahlbornbridge.ir";
@@ -1329,12 +1494,50 @@ bool CreateStreamDeckOrganLoadedProfile()
             // else: empty IR action = black filler (plugin paints it black)
             keys[base + s] = key;
         }
+
+        if (isPlusXL)
+        {
+            // Keys 28..31: audio level meters.
+            const char* meters[] = { "AUDIO_HAUPTWERK_L", "AUDIO_FRONT_L", "AUDIO_SIDE_L", "AUDIO_REAR_L" };
+            for (int m = 0; m < 4; ++m)
+            {
+                KeyAction key;
+                key.actionUUID = "com.ahlbornbridge.levelmeter";
+                key.titleAlignment = "middle";
+                key.titleColor = "#ffffff";
+                key.meterChannel = meters[m];
+                keys[base + fixedRowStart + m] = key;
+            }
+
+            // Keys 32..36: placeholders (action still to be defined), PNG from Icons.
+            const char* placeholders[][2] = {
+                { "Equalizer", "Eq.png" },
+                { "Compressor", "Comp.png" },
+                { "Home", "Home.png" },
+                { "Prev", "Prev.png" },
+                { "Next", "Next.png" } };
+            for (int k = 0; k < 5; ++k)
+            {
+                KeyAction key;
+                key.actionUUID = "com.elgato.streamdeck.system.hotkey";
+                key.titleAlignment = "bottom";
+                key.titleColor = "#ffffff";
+                key.title = placeholders[k][0];
+                std::string icon = iconsDir + placeholders[k][1];
+                std::error_code ec;
+                if (fs::exists(icon, ec))
+                    key.imagePath = icon;
+                keys[base + fixedRowStart + 4 + k] = key;
+            }
+        }
     }
 
-    bool ok = CreateStreamDeckProfile("OrganLoaded", -1, keys);
-    log(std::string("CreateStreamDeckProfile returned: ") + (ok ? "SUCCESS" : "FAILED"));
+    // +XL: only the plugin-bundled "OrganLoaded XL" package (no ProfilesV3 copy).
+    bool ok = isPlusXL
+        ? CreateStreamDeckPluginProfile("OrganLoaded XL", keys, 5)
+        : CreateStreamDeckProfileForDevice("OrganLoaded", device, deviceType, keys);
     if (ok)
-        std::cout << "OrganLoaded profile generated dynamically for "
+        std::cout << "OrganLoaded profile generated for " << device.model << ": "
                   << churches.size() << " churches across " << numPages << " page(s).\n";
     return ok;
 }
@@ -1360,14 +1563,64 @@ bool EnsureStreamDeckProfilesInstalled()
         return false;
     }
 
+    // +XL uses only the plugin-installed "<name> XL" profiles. Remove leftover
+    // bridge-created copies (no InstalledByPluginUUID) on +XL devices. Only
+    // while Stream Deck is closed, otherwise it would rewrite them.
+    if (!IsProcessRunningByName(L"StreamDeck.exe"))
+    {
+        std::error_code ec;
+        for (const auto& entry : fs::directory_iterator(rootPath, ec))
+        {
+            if (!entry.is_directory() || entry.path().extension() != L".sdProfile") continue;
+            if (DeviceTypeFromModel(ReadDeviceInfo(entry.path()).model) != 5) continue;
+            std::ifstream f(entry.path() / "manifest.json");
+            if (!f.is_open()) continue;
+            std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            f.close();
+            if (content.find("InstalledByPluginUUID") != std::string::npos) continue;
+            for (const char* n : { "AhlbornBridge", "OrganLoaded", "AhlbornBridge Switches" })
+            {
+                if (content.find(std::string("\"Name\":\"") + n + "\"") == std::string::npos) continue;
+                std::error_code rec;
+                fs::remove_all(entry.path(), rec);
+                std::cout << "Removed bridge-created +XL profile '" << n << "'\n";
+                break;
+            }
+        }
+    }
+
+    // Bridge-owned profiles are only expected on non-+XL devices.
     auto profileExists = [&](const std::string& name) -> bool
         {
-            return !FindExistingProfile(rootPath, name).empty();
+            bool anyNonXL = false;
+            for (const DeviceInfo& d : FindAllDevices(rootPath))
+            {
+                if (DeviceTypeFromModel(d.model) == 5) continue;
+                anyNonXL = true;
+                if (!FindExistingProfile(rootPath, name, d.uuid).empty()) return true;
+            }
+            return !anyNonXL;
         };
 
     bool allOk = true;
 
-    if (!profileExists("AhlbornBridge"))
+    // Stream Deck +XL needs its own plugin-bundled "<name> XL" packages so the
+    // plugin can switchToProfile on that device. A plugin redeploy wipes them.
+    bool hasPlusXL = false;
+    for (const DeviceInfo& d : FindAllDevices(rootPath))
+        if (DeviceTypeFromModel(d.model) == 5) { hasPlusXL = true; break; }
+    auto pluginPackageMissing = [&](const std::wstring& name) -> bool
+        {
+            if (!hasPlusXL) return false;
+            wchar_t appData[MAX_PATH] = {};
+            if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData))) return false;
+            std::error_code ec;
+            return !fs::exists(std::wstring(appData)
+                + L"\\Elgato\\StreamDeck\\Plugins\\com.ahlbornbridge.organ.sdPlugin\\"
+                + name + L".streamDeckProfile", ec);
+        };
+
+    if (!profileExists("AhlbornBridge") || pluginPackageMissing(L"AhlbornBridge XL"))
     {
         std::cout << "First install: creating 'AhlbornBridge' profile...\n";
         if (!CreateStreamDeckProfileFromSettings()) allOk = false;
@@ -1379,7 +1632,7 @@ bool EnsureStreamDeckProfilesInstalled()
         if (!CreateStreamDeckSwitchesProfile()) allOk = false;
     }
 
-    if (!profileExists("OrganLoaded"))
+    if (!profileExists("OrganLoaded") || pluginPackageMissing(L"OrganLoaded XL"))
     {
         std::cout << "First install: creating 'OrganLoaded' profile...\n";
         if (!CreateStreamDeckOrganLoadedProfile()) allOk = false;

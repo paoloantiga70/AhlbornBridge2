@@ -8,6 +8,7 @@
 #include <cwchar>
 #include <string>
 #include <vector>
+#include <memory>
 #include <thread>
 #include <shlobj.h>
 #include <knownfolders.h>
@@ -37,6 +38,44 @@ static HMIDIIN   g_hDisplayPortBIn = nullptr;
 static UINT      g_displayPortBDevIndex = UINT(-1);
 static MIDIHDR   g_displayPortBHdr{};
 static char      g_displayPortBSysexBuf[256]{};
+
+// SysEx receive buffers for the bridge input devices. WinMM only delivers SysEx
+// as MIM_LONGDATA, and only if a buffer was pre-queued via midiInPrepareHeader +
+// midiInAddBuffer. Each bridge input gets its own persistent buffer, tracked here
+// so MidiInProc can log incoming SysEx and requeue the buffer.
+struct BridgeSysexBuffer
+{
+    HMIDIIN  handle = nullptr;
+    MIDIHDR  hdr{};
+    char     buf[1024]{};
+};
+static std::vector<std::unique_ptr<BridgeSysexBuffer>> g_bridgeSysexBuffers;
+
+// Set while bridge inputs are being closed/reset so the MIM_LONGDATA callback
+// does not requeue buffers mid-teardown (which would deadlock midiInReset/Close).
+static std::atomic<bool> g_bridgeSysexClosing{ false };
+
+// Prepares and queues a SysEx receive buffer on a bridge input handle so the
+// device can deliver MIM_LONGDATA (SysEx) messages. Must be called after the
+// input has been opened. Safe to call once per handle.
+static void RegisterBridgeSysexBuffer(HMIDIIN h)
+{
+    if (!h)
+        return;
+    for (const auto& b : g_bridgeSysexBuffers)
+        if (b->handle == h)
+            return; // already registered
+
+    auto entry = std::make_unique<BridgeSysexBuffer>();
+    entry->handle = h;
+    entry->hdr.lpData = entry->buf;
+    entry->hdr.dwBufferLength = sizeof(entry->buf);
+    if (midiInPrepareHeader(h, &entry->hdr, sizeof(entry->hdr)) == MMSYSERR_NOERROR &&
+        midiInAddBuffer(h, &entry->hdr, sizeof(entry->hdr)) == MMSYSERR_NOERROR)
+    {
+        g_bridgeSysexBuffers.push_back(std::move(entry));
+    }
+}
 // Authoritative "organ is ready for play" flag from the Hauptwerk display SysEx
 // (IsOrganAndAudioAndMIDIReady). Used as the primary ready-state source.
 std::atomic<bool> g_hwDisplayOrganReady{ false };
@@ -44,6 +83,9 @@ std::atomic<bool> g_hwDisplayOrganReady{ false };
 // Audio level clipping state from the Hauptwerk display SysEx (AudioLevelClipping):
 // 0 = green (ok), 1 = orange (near clip), 2 = red (clipping / distortion).
 std::atomic<int> g_hwAudioLevelClipping{ 0 };
+std::atomic<int> g_hwMasterDbTenths{ 0 };
+// Master volume (0..100) from the Hauptwerk display SysEx F0 7D 1B 29 xx F7.
+std::atomic<int> g_hwMasterVolume{ 0 };
 
 // Per-slot last-message timestamp for activity indicators.
 // Index matches the slot order: 0 = hMidiIn, 1 = hMidiIn2, 2+ = g_midiIns extras.
@@ -102,34 +144,36 @@ std::atomic<bool> g_rankOptionsDialogActive{ false };
 // cancels the dialog (no load follows).
 std::atomic<bool> g_rankCacheRebuildPending{ false };
 std::atomic<DWORD> g_rankCacheRebuildTick{ 0 };
-// --- Altiverb knob control via incoming MIDI CC ---
-// Specific MIDI Control Change messages are translated into normalized OSC floats
-// and sent to Altiverb knobs inside Bidule. knobValue = (midiValue/127) * scale.
-// Mapping (all CC 7):
-//   176 (channel 1) -> /DSP_FRONT/RvrbTime
-//   177 (channel 2) -> /DSP_SIDE/RvrbTime
-//   178 (channel 3) -> /DSP_REAR/RvrbTime
-namespace {
-    constexpr int   kAltiverbRvrbTimeCC    = 7;        // Control Change number
-    constexpr float kAltiverbRvrbTimeScale = 0.64285f;
-
-    struct AltiverbCcMapping {
-        int            channel;      // 1-based MIDI channel
-        const wchar_t* oscAddress;
-    };
-
-    const AltiverbCcMapping kAltiverbRvrbTimeMap[] = {
-        { 1, L"/DSP_FRONT/RvrbTime" },
-        { 2, L"/DSP_SIDE/RvrbTime"  },
-        { 3, L"/DSP_REAR/RvrbTime"  },
-    };
-}
 // Updated in MidiInProc; read by RefreshInternalBridgePortLeds for the activity LED.
 static std::atomic<DWORD> g_hwVirtualBLastMsgTick{ 0 };
 
 DWORD GetHauptwerkVirtualBLastMsgTime()
 {
     return g_hwVirtualBLastMsgTick.load(std::memory_order_relaxed);
+}
+
+// Display Port (B) last SysEx receive tick (updated in MidiInProc).
+static std::atomic<DWORD> g_displayPortBLastMsgTick{ 0 };
+
+// Port status for the Stream Deck status panel:
+// 0 = input not open, 1 = open but no recent data, 2 = data received recently.
+static int PortActivityState(bool open, DWORD lastTick, DWORD windowMs)
+{
+    if (!open) return 0;
+    if (lastTick != 0 && GetTickCount() - lastTick <= windowMs) return 2;
+    return 1;
+}
+
+int GetDisplayPortBState()
+{
+    return PortActivityState(g_hDisplayPortBIn != nullptr,
+        g_displayPortBLastMsgTick.load(std::memory_order_relaxed), 15000);
+}
+
+int GetHauptwerkVirtualBState()
+{
+    return PortActivityState(g_hHwVirtualBIn != nullptr,
+        g_hwVirtualBLastMsgTick.load(std::memory_order_relaxed), 15000);
 }
 
 void CloseHauptwerkProcess();
@@ -229,6 +273,32 @@ namespace
                 static_cast<unsigned>(data1),
                 static_cast<unsigned>(data2));
         }
+    }
+
+    // Logs an incoming SysEx message (received as MIM_LONGDATA) to the MIDI
+    // monitor as a hex dump of its raw bytes.
+    static void LogMidiMonitorSysex(const std::wstring& deviceName, const unsigned char* data, int len)
+    {
+        if (!g_midiMonitorEnabled.load(std::memory_order_relaxed))
+            return;
+        if (!data || len <= 0)
+            return;
+
+        std::string hex;
+        hex.reserve(static_cast<size_t>(len) * 3);
+        char byteStr[4];
+        const int maxBytes = 64; // cap the dump length for readability
+        const int shown = (len < maxBytes) ? len : maxBytes;
+        for (int i = 0; i < shown; ++i)
+        {
+            snprintf(byteStr, sizeof(byteStr), "%02X ", data[i]);
+            hex += byteStr;
+        }
+        if (len > shown)
+            hex += "...";
+
+        printf("\n[MIDI MON][IN][%S] type=SysEx len=%d bytes=%s\n\n",
+            deviceName.c_str(), len, hex.c_str());
     }
 
     // ---------------------------------------------------------------
@@ -2336,6 +2406,7 @@ namespace
 			g_midiIns.push_back(hMidiIn);
 		else
 			g_midiIns[0] = hMidiIn;
+		RegisterBridgeSysexBuffer(hMidiIn);
 		return true;
 	}
 
@@ -2368,6 +2439,7 @@ namespace
 			g_midiIns.push_back(hMidiIn2);
 		else
 			g_midiIns[1] = hMidiIn2;
+		RegisterBridgeSysexBuffer(hMidiIn2);
 		printf("\n");
 		return true;
 	}
@@ -2518,6 +2590,33 @@ bool EnqueueMidiOutMessage(DWORD msg)
     return g_midiOutQueue.TryEnqueue(msg);
 }
 
+// Sends a SysEx message to the same outputs used for Hauptwerk short messages.
+bool SendMidiOutSysex(const unsigned char* data, int len)
+{
+    if (!data || len < 3) return false;
+    std::vector<char> buf(data, data + len);
+    bool ok = false;
+    EnterCriticalSection(&g_midiOutLock);
+    for (HMIDIOUT out : g_midiOuts)
+    {
+        if (out == nullptr) continue;
+        MIDIHDR hdr{};
+        hdr.lpData = buf.data();
+        hdr.dwBufferLength = (DWORD)len;
+        hdr.dwBytesRecorded = (DWORD)len;
+        if (midiOutPrepareHeader(out, &hdr, sizeof(hdr)) != MMSYSERR_NOERROR) continue;
+        if (midiOutLongMsg(out, &hdr, sizeof(hdr)) == MMSYSERR_NOERROR)
+        {
+            ok = true;
+            for (int i = 0; i < 200 && !(hdr.dwFlags & MHDR_DONE); ++i)
+                Sleep(1);
+        }
+        midiOutUnprepareHeader(out, &hdr, sizeof(hdr));
+    }
+    LeaveCriticalSection(&g_midiOutLock);
+    return ok;
+}
+
 void EnqueueLoadInstalledOrgan(int index)
 {
     if (index < 1 || index > 127) return;
@@ -2548,6 +2647,22 @@ void EnqueueToggleBidule()
 // Close all dynamic inputs and reopen from the new name list.
 void SetAssignedMidiInputNames(const std::vector<std::wstring>& names)
 {
+    // Release any SysEx receive buffers before closing their input handles.
+    // Signal the callback to stop requeuing buffers, then stop/reset each input
+    // (this flushes pending buffers synchronously) and unprepare the headers.
+    g_bridgeSysexClosing.store(true, std::memory_order_release);
+    for (auto& b : g_bridgeSysexBuffers)
+    {
+        if (b->handle)
+        {
+            midiInStop(b->handle);
+            midiInReset(b->handle);
+            midiInUnprepareHeader(b->handle, &b->hdr, sizeof(b->hdr));
+        }
+    }
+    g_bridgeSysexBuffers.clear();
+    g_bridgeSysexClosing.store(false, std::memory_order_release);
+
     // Close all open input handles beyond the first two legacy slots.
     for (size_t i = 2; i < g_midiIns.size(); ++i)
     {
@@ -2585,7 +2700,7 @@ void SetAssignedMidiInputNames(const std::vector<std::wstring>& names)
         {
             HMIDIIN hExtra = nullptr;
             if (midiInOpen(&hExtra, idx, (DWORD_PTR)MidiInProc, 0, CALLBACK_FUNCTION) == MMSYSERR_NOERROR)
-            { midiInStart(hExtra); g_midiIns.push_back(hExtra); anyOpened = true; }
+            { midiInStart(hExtra); g_midiIns.push_back(hExtra); RegisterBridgeSysexBuffer(hExtra); anyOpened = true; }
         }
     }
     if (!anyOpened) g_inputDeviceOpen = false;
@@ -2856,7 +2971,6 @@ DWORD WINAPI WatchdogThread(LPVOID)
                 printf("\n>>> *************************** >>>\n");
                 printf(">>> AHLBORN 250 SL DISCONNECTED >>>\n");
                 printf(">>> *************************** >>>\n");
-                ShowAhlbornClosedSplash();
 
                 StopTrayIconFlashingInternal();
 				UpdateTrayIconTooltip(L"AHLBORN 250 SL (OFF)");
@@ -2932,7 +3046,6 @@ DWORD WINAPI WatchdogThread(LPVOID)
                 printf("\n>>> ************************ >>>\n");
                 printf(">>> AHLBORN 250 SL CONNECTED >>>\n");
                 printf(">>> ************************ >>>\n");
-                ShowAhlbornStartedSplash();
                 g_hauptwerkKeyHeld = false;
                 if (feMessageAlive && g_hauptwerkMainWindow == nullptr)
                     {
@@ -3589,6 +3702,22 @@ void OpenHauptwerkVirtualBInput()
 // ---------------------------------------------------------------------------
 static void HandleDisplayPortSysex(const unsigned char* data, int len)
 {
+    // Master dB: F0 7D 1A 1D b0 b1 b2 b3 F7 -> 28-bit signed, tenths of dB.
+    if (len == 9 && data[0] == 0xF0 && data[1] == 0x7D && data[2] == 0x1A && data[3] == 0x1D && data[8] == 0xF7)
+    {
+        int v = ((data[4] & 0x7F) << 21) | ((data[5] & 0x7F) << 14) | ((data[6] & 0x7F) << 7) | (data[7] & 0x7F);
+        if (data[4] & 0x40) v -= (1 << 28);
+        if (v < -240) v = -240;
+        if (v > 240) v = 240;
+        int prev = g_hwMasterDbTenths.exchange(v);
+        if (v != prev)
+        {
+            printf("\n[MIDI MON] [Display] MasterDb = %+.1f dB\n\n", v / 10.0);
+            NotifyStreamDeckOrganState(g_currentLoadedInstalledOrganIndex.load());
+        }
+        return;
+    }
+
     // Expected form: F0 7D 1B <var> <value> F7 (6 bytes)
     if (len < 6 || data[0] != 0xF0 || data[1] != 0x7D || data[2] != 0x1B || data[len - 1] != 0xF7)
         return;
@@ -3656,6 +3785,18 @@ static void HandleDisplayPortSysex(const unsigned char* data, int len)
         {
             printf("\n[MIDI MON] [Display] AudioLevelClipping = %d%s\n\n",
                 level, level == 2 ? " (RED - audio clipping!)" : "");
+            stateChanged = true;
+        }
+        break;
+    }
+    case 0x29: // Master volume (0..100) -> Stream Deck +XL display 0
+    {
+        int vol = (int)value;
+        if (vol > 100) vol = 100;
+        int prev = g_hwMasterVolume.exchange(vol);
+        if (vol != prev)
+        {
+            printf("\n[MIDI MON] [Display] MasterVolume = %d\n\n", vol);
             stateChanged = true;
         }
         break;
@@ -4335,12 +4476,30 @@ void CALLBACK MidiInProc(
 			MIDIHDR* hdr = reinterpret_cast<MIDIHDR*>(dwParam1);
 			if (hdr && hdr->dwBytesRecorded > 0)
 			{
+				g_displayPortBLastMsgTick.store(GetTickCount(), std::memory_order_relaxed);
 				HandleDisplayPortSysex(
 					reinterpret_cast<const unsigned char*>(hdr->lpData),
 					(int)hdr->dwBytesRecorded);
 			}
 			// Requeue the buffer so further SysEx messages keep being received.
 			if (hdr)
+				midiInAddBuffer(hMidiIn, hdr, sizeof(MIDIHDR));
+		}
+		// SysEx received on a bridge input: log it to the MIDI monitor, then
+		// requeue the buffer so further SysEx messages keep being received.
+		else if (wMsg == MIM_LONGDATA)
+		{
+			MIDIHDR* hdr = reinterpret_cast<MIDIHDR*>(dwParam1);
+			if (hdr && hdr->dwBytesRecorded > 0)
+			{
+				LogMidiMonitorSysex(GetMidiInDeviceName(hMidiIn),
+					reinterpret_cast<const unsigned char*>(hdr->lpData),
+					(int)hdr->dwBytesRecorded);
+			}
+			// Do not requeue while inputs are being torn down: midiInReset
+			// flushes pending buffers through this callback, and re-adding one
+			// mid-reset would deadlock midiInReset/midiInClose.
+			if (hdr && !g_bridgeSysexClosing.load(std::memory_order_acquire))
 				midiInAddBuffer(hMidiIn, hdr, sizeof(MIDIHDR));
 		}
 		return;
@@ -4394,22 +4553,6 @@ void CALLBACK MidiInProc(
 	uint8_t status = msg & 0xFF;
 	uint8_t data1 = (msg >> 8) & 0xFF;
 	uint8_t data2 = (msg >> 16) & 0xFF;
-
-	// --- Altiverb knob control ---
-	// Translate mapped Control Change messages into normalized OSC floats for Bidule.
-	if ((status & 0xF0) == 0xB0 && data1 == kAltiverbRvrbTimeCC)
-	{
-		int channel = (status & 0x0F) + 1;
-		for (const auto& m : kAltiverbRvrbTimeMap)
-		{
-			if (m.channel == channel)
-			{
-				float knobValue = (static_cast<float>(data2) / 127.0f) * kAltiverbRvrbTimeScale;
-				SendBiduleOscFloatCommand(m.oscAddress, knobValue);
-				break;
-			}
-		}
-	}
 
 	if (g_midiRouterEnabled.load())
 	{

@@ -102,6 +102,67 @@
             "SupportedInMultiActions": false,
             "Tooltip": "Show a horizontal audio level (VU) meter from the DSP_FRONT level (OSC port 5001)",
             "UUID": "com.ahlbornbridge.levelmeter"
+        },
+        {
+            "Icon": "images/organ-off",
+            "Name": "Gauge Dial",
+            "Controllers": ["Encoder"],
+            "Encoder": {
+                "layout": "layouts/gauge.json",
+                "TriggerDescription": {
+                    "Rotate": "Adjust value",
+                    "Push": "Reset to 0"
+                }
+            },
+            "States": [
+                {
+                    "Image": "images/organ-off",
+                    "TitleAlignment": "middle",
+                    "FontSize": "11"
+                }
+            ],
+            "SupportedInMultiActions": false,
+            "Tooltip": "Test semicircular gauge dial (0..100) rendered by the plugin",
+            "UUID": "com.ahlbornbridge.gauge"
+        },
+        {
+            "Icon": "images/organ-off",
+            "Name": "Hauptwerk Display",
+            "Controllers": ["Encoder"],
+            "Encoder": {
+                "layout": "layouts/gauge.json",
+                "TriggerDescription": {
+                    "Rotate": "Change mode (display 5)"
+                }
+            },
+            "States": [
+                {
+                    "Image": "images/organ-off",
+                    "TitleAlignment": "middle",
+                    "FontSize": "11"
+                }
+            ],
+            "SupportedInMultiActions": false,
+            "Tooltip": "Hauptwerk display for Stream Deck +XL encoders (displayIndex 0-5)",
+            "UUID": "com.ahlbornbridge.hwdisplay"
+        },
+        {
+            "Icon": "images/organ-off",
+            "Name": "System Status",
+            "Controllers": ["Encoder"],
+            "Encoder": {
+                "layout": "layouts/gauge.json"
+            },
+            "States": [
+                {
+                    "Image": "images/organ-off",
+                    "TitleAlignment": "middle",
+                    "FontSize": "11"
+                }
+            ],
+            "SupportedInMultiActions": false,
+            "Tooltip": "System status panel across the Stream Deck +XL touch strip (displayIndex 0-5)",
+            "UUID": "com.ahlbornbridge.status"
         }
     ],
     "Author": "Paolo Antiga",
@@ -119,6 +180,14 @@
         {
             "Name": "OrganLoaded",
             "DeviceType": 3
+        },
+        {
+            "Name": "AhlbornBridge XL",
+            "DeviceType": 13
+        },
+        {
+            "Name": "OrganLoaded XL",
+            "DeviceType": 13
         }
     ],
     "OS": [
@@ -132,5 +201,5 @@
         "MinimumVersion": "6.0"
     },
     "UUID": "com.ahlbornbridge.organ",
-    "Version": "1.4.31"
+    "Version": "1.4.153"
 }

@@ -78,6 +78,7 @@ struct KeyAction
     std::string oscFront;       // FRONT IR_Autom value
     std::string oscSide;        // SIDE IR_Autom value
     std::string oscRear;        // REAR IR_Autom value
+    std::string meterChannel;   // com.ahlbornbridge.levelmeter channel (e.g. AUDIO_FRONT_L)
     MidiSettings midi;
 };
 
@@ -132,10 +133,18 @@ std::vector<ChurchInfo> LoadChurches();
 
 // Searches ProfilesV3 for an existing .sdProfile with the given name.
 // Returns the full path to the .sdProfile folder, or empty if not found.
-std::wstring FindExistingProfile(const std::wstring& rootPath, const std::string& profileName);
+std::wstring FindExistingProfile(const std::wstring& rootPath, const std::string& profileName,
+    const std::string& deviceUuid = "");
+
+// Returns one DeviceInfo per distinct Stream Deck device found in ProfilesV3.
+std::vector<DeviceInfo> FindAllDevices(const std::wstring& rootPath);
 
 bool CreateStreamDeckProfile(const std::string& profileName, int deviceType = -1,
     const std::map<int, KeyAction>& keys = {});
+
+// Creates (or updates) a profile in ProfilesV3 bound to a specific device.
+bool CreateStreamDeckProfileForDevice(const std::string& profileName, const DeviceInfo& device,
+    int deviceType, const std::map<int, KeyAction>& keys);
 
 // Creates the Stream Deck profile from the installed organs in Settings.xml.
 // Called once on first launch after Settings.xml has been written.
@@ -159,6 +168,6 @@ bool EnsureStreamDeckProfilesInstalled();
 // <profileName>.streamDeckProfile inside the installed plugin folder. This is
 // the only profile format the Stream Deck switchToProfile API can activate.
 bool CreateStreamDeckPluginProfile(const std::string& profileName,
-    const std::map<int, KeyAction>& keys);
+    const std::map<int, KeyAction>& keys, int targetDeviceType = 3);
 
 

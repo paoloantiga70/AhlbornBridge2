@@ -3,6 +3,8 @@
 #include "Xml.h"
 #include "Hauptwerk.h"
 #include "StreamDeck_profiler.h"
+#include "Midi2Endpoint.h"
+#include "Version.h"
 #include <algorithm>
 #include <windows.h>
 #include <mmsystem.h>
@@ -508,7 +510,15 @@ static std::string BuildStateJson(int loadedIndex)
            ",\"loadingProgress\":" + std::to_string(loadingProgress) +
            ",\"loadingVisible\":" + std::string(loadingVisible ? "true" : "false") +
            ",\"biduleSplashActive\":" + std::string(biduleSplashActive ? "true" : "false") +
-           ",\"audioClipping\":" + std::to_string(audioClipping) + "}";
+           ",\"audioClipping\":" + std::to_string(audioClipping) +
+           ",\"masterVolume\":" + std::to_string(std::clamp(g_hwMasterVolume.load(), 0, 100)) +
+           ",\"masterDbTenths\":" + std::to_string(std::clamp(g_hwMasterDbTenths.load(), -240, 240)) +
+           ",\"appVersion\":\"" + std::string(APP_VERSION) + "\"" +
+           ",\"midiConsoleIn\":" + std::string(IsMidiInputDeviceOpen() ? "true" : "false") +
+           ",\"midiHwFeedback\":" + std::to_string(GetHauptwerkVirtualBState()) +
+           ",\"midiVirtualB\":" + std::string(IsMidiOutputDeviceOpen() ? "true" : "false") +
+           ",\"midiDisplayPort\":" + std::to_string(GetDisplayPortBState()) +
+           ",\"biduleRunning\":" + std::string((IsProcessRunningByName(L"bidule.exe") || IsProcessRunningByName(L"Bidule.exe")) ? "true" : "false") + "}";
 }
 
 static void HandlePipeMessage(const std::string& msg)
@@ -563,6 +573,18 @@ static void HandlePipeMessage(const std::string& msg)
         printf("[PipeServer] Toggle Bidule window requested\n");
         bool toggled = ToggleBiduleWindowVisibility();
         PipeSend(std::string("{\"type\":\"ack\",\"command\":\"toggleBiduleWindow\",\"ok\":") + (toggled ? "true" : "false") + "}");
+    }
+    else if (msg.find("\"dspOpenUi\"") != std::string::npos)
+    {
+        // Single DSP plugin UI open/close: /DSP_xxx/Open_UI "true"|"false".
+        std::string dsp = JsonExtractStringValue(msg, "dsp");
+        bool open = JsonExtractInt(msg, "open") != 0;
+        if (dsp == "DSP_FRONT" || dsp == "DSP_SIDE" || dsp == "DSP_REAR")
+        {
+            std::wstring addr = L"/" + std::wstring(dsp.begin(), dsp.end()) + L"/Open_UI";
+            printf("[PipeServer] %s Open_UI -> %s\n", dsp.c_str(), open ? "true" : "false");
+            SendBiduleOscStringCommand(addr, open ? L"true" : L"false");
+        }
     }
     else if (msg.find("\"toggleAltiverbUi\"") != std::string::npos)
     {
@@ -648,6 +670,62 @@ static void HandlePipeMessage(const std::string& msg)
     {
         printf("[PipeServer] Client requested switch list\n");
         PipeSend(BuildSwitchesPayload());
+    }
+    else if (msg.find("\"hwDbStep\"") != std::string::npos)
+    {
+        // Master dB buttons in Hauptwerk: F0 7D 1B 41 vv F7
+        // (00 = reset to 0, 01 = dec, 02 = inc). Sent to Hauptwerk only.
+        int value = JsonExtractInt(msg, "value");
+        int count = JsonExtractInt(msg, "count");
+        if (count < 1) count = 1;
+        if (count > 24) count = 24;
+        if (value >= 0 && value <= 2)
+        {
+            const unsigned char sx[6] = { 0xF0, 0x7D, 0x1B, 0x41, (unsigned char)value, 0xF7 };
+            bool ok = true;
+            for (int i = 0; i < count; ++i)
+                ok = SendMidiOutSysex(sx, 6) && ok;
+            printf("[PipeServer] Hauptwerk dB SysEx F0 7D 1B 41 %02X F7 x%d: %s\n", value, count, ok ? "sent OK" : "FAILED");
+        }
+    }
+    else if (msg.find("\"hwRpn\"") != std::string::npos)
+    {
+        // Hauptwerk RPN from the Stream Deck +XL dials (e.g. master volume,
+        // ch10 RPN 00/01): B9 65 msb, B9 64 lsb, B9 06 value, B9 26 00.
+        // Sent only to Hauptwerk via AhlbornBridge Virtual Port.
+        int channel = JsonExtractInt(msg, "channel");
+        int msb = JsonExtractInt(msg, "msb");
+        int lsb = JsonExtractInt(msg, "lsb");
+        int value = JsonExtractInt(msg, "value");
+        // Data Entry LSB (CC 38): Hauptwerk reads MSB+LSB as 14-bit, so a 00 LSB
+        // makes full scale 100 arrive as ~99. The plugin sends a proportional LSB.
+        int fine = JsonExtractInt(msg, "fine");
+        if (fine < 0 || fine > 127) fine = 0;
+        if (channel >= 1 && channel <= 16 && msb >= 0 && msb <= 127 && lsb >= 0 && lsb <= 127 && value >= 0 && value <= 127)
+        {
+            DWORD status = static_cast<DWORD>(0xB0 | ((channel - 1) & 0x0F));
+            auto cc = [&](int ctl, int val) {
+                return EnqueueMidiOutMessage(status | (static_cast<DWORD>(ctl) << 8) | (static_cast<DWORD>(val) << 16));
+            };
+            bool ok = cc(0x65, msb) && cc(0x64, lsb) && cc(0x06, value) && cc(0x26, fine);
+            printf("[PipeServer] Hauptwerk RPN ch=%d %02X/%02X value=%d fine=%d: %s\n", channel, msb, lsb, value, fine, ok ? "enqueued OK" : "FAILED");
+        }
+    }
+    else if (msg.find("\"hwCc\"") != std::string::npos)
+    {
+        // Hauptwerk control CC from the Stream Deck +XL dials (e.g. master
+        // volume CC7 ch10). Sent only to Hauptwerk via AhlbornBridge Virtual
+        // Port; NOT mirrored to the physical console.
+        int channel = JsonExtractInt(msg, "channel");
+        int cc = JsonExtractInt(msg, "cc");
+        int value = JsonExtractInt(msg, "value");
+        if (channel >= 1 && channel <= 16 && cc >= 0 && cc <= 127 && value >= 0 && value <= 127)
+        {
+            DWORD midiMsg = static_cast<DWORD>(0xB0 | ((channel - 1) & 0x0F)) |
+                            (static_cast<DWORD>(cc) << 8) | (static_cast<DWORD>(value) << 16);
+            bool ok = EnqueueMidiOutMessage(midiMsg);
+            printf("[PipeServer] Hauptwerk CC ch=%d cc=%d value=%d: %s\n", channel, cc, value, ok ? "enqueued OK" : "FAILED");
+        }
     }
     else if (msg.find("\"switchCc\"") != std::string::npos)
     {

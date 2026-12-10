@@ -60,6 +60,9 @@ DWORD GetMidiOutputLastMsgByDeviceName(const std::wstring& deviceName);
 // received on "Hauptwerk Virtual (B)". Used for the activity LED in the
 // internal bridge ports view.  Returns 0 if no message has arrived yet.
 DWORD GetHauptwerkVirtualBLastMsgTime();
+// 0 = input not open, 1 = open/no recent data, 2 = data received recently.
+int GetDisplayPortBState();
+int GetHauptwerkVirtualBState();
 void RefreshMidiDeviceStatus();
 void CleanupMidiLocks();
 void CALLBACK MidiInProc(
@@ -79,6 +82,7 @@ bool IsOutputChannelActive(int ch);
 void ClearOutputNotes();
 // Enqueue a raw MIDI message for the output worker thread.
 bool EnqueueMidiOutMessage(DWORD msg);
+bool SendMidiOutSysex(const unsigned char* data, int len);
 // Enable/disable verbose MIDI monitor tracing on debug console.
 void SetMidiMonitorEnabled(bool enabled);
 bool IsMidiMonitorEnabled();
@@ -134,6 +138,8 @@ extern std::atomic<int> g_streamDeckLoadingProgress;
 extern std::atomic<bool> g_streamDeckBiduleSplashActive;
 // Audio level clipping from Hauptwerk display SysEx: 0 green, 1 orange, 2 red (clipping).
 extern std::atomic<int> g_hwAudioLevelClipping;
+extern std::atomic<int> g_hwMasterDbTenths;
+extern std::atomic<int> g_hwMasterVolume;
 
 using Clock = std::chrono::steady_clock;
 using TimePoint = std::chrono::time_point<Clock>;

@@ -1,4 +1,4 @@
-// AhlbornBridgeSD.exe  —  Native Stream Deck plugin for AhlbornBridge
+﻿// AhlbornBridgeSD.exe  —  Native Stream Deck plugin for AhlbornBridge
 //
 // Launched by Stream Deck with:
 //   --port <port> --pluginUUID <uuid> --registerEvent <event> --info <json>
@@ -28,6 +28,8 @@
 #include <chrono>
 #include <cstdarg>
 #include <share.h>
+#include <cmath>
+#include "PluginVersion.h"
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "ws2_32.lib")
@@ -37,19 +39,36 @@ static const int PI_HTTP_PORT = 28781;
 // ─── File logger
 
 static FILE* g_logFile = nullptr;
+static std::wstring g_logPath;
+static std::mutex g_logMutex;
+constexpr long kLogMaxBytes = 5L * 1024 * 1024;  // rotate to .old at 5 MB
+
+static void LogOpen()
+{
+    g_logFile = _wfsopen(g_logPath.c_str(), L"a", _SH_DENYNO);
+    if (g_logFile) setvbuf(g_logFile, NULL, _IOLBF, 4096);
+}
 
 static void LogInit()
 {
     wchar_t tmpPath[MAX_PATH];
     GetTempPathW(MAX_PATH, tmpPath);
-    std::wstring logPath = std::wstring(tmpPath) + L"AhlbornBridgeSD.log";
-    g_logFile = _wfsopen(logPath.c_str(), L"a", _SH_DENYNO);
-    if (g_logFile) setvbuf(g_logFile, NULL, _IOLBF, 4096);
+    g_logPath = std::wstring(tmpPath) + L"AhlbornBridgeSD.log";
+    LogOpen();
 }
 
 static void Log(const char* fmt, ...)
 {
+    std::lock_guard<std::mutex> ll(g_logMutex);
     if (!g_logFile) return;
+    if (ftell(g_logFile) >= kLogMaxBytes)
+    {
+        fclose(g_logFile);
+        std::wstring oldPath = g_logPath + L".old";
+        MoveFileExW(g_logPath.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        LogOpen();
+        if (!g_logFile) return;
+    }
     SYSTEMTIME st;
     GetLocalTime(&st);
     fprintf(g_logFile, "%02d:%02d:%02d.%03d  ",
@@ -82,6 +101,9 @@ static std::atomic<bool> g_running{ true };
 
 static std::mutex  g_deviceMutex;
 static std::string g_currentDeviceId;
+// SDK device type per device id (from deviceDidConnect). 13 = Stream Deck +XL.
+static std::map<std::string, int> g_deviceTypeById;
+static const int kDeviceTypePlusXL = 13;
 
 // Stream Deck profile (packaged in the plugin) activated when an organ is loaded.
 static const char* kOrganLoadedProfile = "OrganLoaded";
@@ -121,6 +143,13 @@ static bool g_altiverbUiOpen = false;
 static bool g_consoleConnected = false;
 static bool g_hauptwerkRunning = false;
 static bool g_biduleSplashActive = false;
+// System status panel extras (from the bridge state message).
+static std::string g_bridgeVersion;
+static bool g_midiConsoleIn = false;
+static int g_midiHwFeedback = 0;   // 0 closed, 1 open/idle, 2 active
+static bool g_midiVirtualB = false;
+static int g_midiDisplayPort = 0;  // 0 closed, 1 open/idle, 2 active
+static bool g_biduleRunning = false;
 // Tracks the previous console-connected state to detect the power-on edge.
 static bool g_prevConsoleConnected = false;
 // Audio level clipping of the loaded organ: 0 green, 1 orange, 2 red (clipping).
@@ -136,6 +165,119 @@ static std::map<std::string, std::pair<float, float>> g_levelByChannel;
 // peak marker can be drawn on the meter once it enters the red zone. Reset to
 // -60 dB when the user presses the meter key. Protected by g_levelByChannelMutex.
 static std::map<std::string, float> g_peakHoldByChannel;
+// Test gauge dial (Encoder) current value (0..100) keyed by action context.
+static std::mutex g_gaugeMutex;
+static std::map<std::string, int> g_gaugeValueByContext;
+// Hauptwerk display (Stream Deck +XL encoders). Key 28 (Hauptwerk level meter)
+// toggles g_hwActive; dial 5 cycles the mode; dials 0-4 show the values that
+// will be received via SysEx from Hauptwerk's Display Port (B).
+enum HwDisplayMode { HW_MODE_AUDIO = 0, HW_MODE_PITCH = 1, HW_MODE_PLAYER = 2 };
+// Main mode selected by the level meter keys 28-31.
+enum HwMainMode { MAIN_HAUPTWERK = 0, MAIN_DSP_FRONT = 1, MAIN_DSP_SIDE = 2, MAIN_DSP_REAR = 3 };
+enum DspSubMode { DSP_SUB_AUDIO = 0, DSP_SUB_REVERB = 1, DSP_SUB_EQ = 2 };
+static std::atomic<int> g_hwMain{ MAIN_HAUPTWERK };
+static std::atomic<int> g_hwMode{ HW_MODE_AUDIO };          // Hauptwerk sub-mode
+static std::atomic<int> g_dspSub[3]{ DSP_SUB_AUDIO, DSP_SUB_AUDIO, DSP_SUB_AUDIO }; // per DSP
+// Values of the DSP AUDIO sub-mode, one per DSP (0 = FRONT, 1 = SIDE, 2 = REAR).
+struct DspAudioValues
+{
+    bool  masterInKnown = false;
+    float masterInDb = -144.0f;   // Master IN Level, -144..+24 dB
+};
+static DspAudioValues g_dspAudio[3];
+// Values of the DSP REVERB sub-mode, one per DSP.
+struct DspReverbValues
+{
+    bool  timeKnown = false;
+    float timePct = 100.0f;       // Reverb Time, 1..150 %
+};
+static DspReverbValues g_dspReverb[3];
+// Long press on DSP meter keys (29-31) toggles the plugin UI.
+constexpr ULONGLONG kLongPressMs = 600;
+static std::mutex g_keyDownTimeMutex;
+static std::map<std::string, ULONGLONG> g_keyDownTimeByContext;
+static bool g_dspUiOpen[3] = { false, false, false };
+
+// Altiverb Reverb Time: OSC 0..1 -> 1..150 % (two linear segments, measured).
+static float RvrbTimeToPct(float x)
+{
+    if (x <= 0.0f) return 1.0f;
+    if (x >= 1.0f) return 150.0f;
+    if (x <= 0.5f) return 1.0f + 158.0f * x;
+    return 80.0f + 140.0f * (x - 0.5f);
+}
+
+static float RvrbTimePctToValue(float pct)
+{
+    if (pct <= 1.0f)   return 0.0f;
+    if (pct >= 150.0f) return 1.0f;
+    if (pct <= 80.0f)  return (pct - 1.0f) / 158.0f;
+    return 0.5f + (pct - 80.0f) / 140.0f;
+}
+
+static int DspTargetToIndex(const std::string& dsp)
+{
+    if (dsp == "DSP_FRONT") return 0;
+    if (dsp == "DSP_SIDE")  return 1;
+    if (dsp == "DSP_REAR")  return 2;
+    return -1;
+}
+
+static const char* DspIndexToTarget(int i)
+{
+    static const char* names[3] = { "DSP_FRONT", "DSP_SIDE", "DSP_REAR" };
+    return (i >= 0 && i < 3) ? names[i] : "DSP_FRONT";
+}
+
+// Inverse of the bridge's MstInLvl mapping: dB -> Bidule fader value 0..1.
+static float MstInLvlDbToValue(float db)
+{
+    if (db <= -144.0f) return 0.0f;
+    if (db >= 24.0f)   return 1.0f;
+    if (db <= -12.0f)  return (1.0f - cbrtf((-12.0f - db) / 132.0f)) / 4.0f;
+    if (db <= 0.0f)    return 0.5f + db / 48.0f;
+    if (db <= 6.0f)    return 0.5f + db / 24.0f;
+    return 0.75f + (db - 6.0f) / 72.0f;
+}
+
+// Dial steps for Master IN Level: 1 dB from +24 to -24, then coarser to -144.
+static const std::vector<float>& MstInLvlLadder()
+{
+    static std::vector<float> ladder = [] {
+        std::vector<float> v = { -144, -120, -96, -80, -70, -60, -50, -45, -40, -36, -33, -30, -27 };
+        for (int d = -24; d <= 24; ++d) v.push_back(static_cast<float>(d));
+        return v;
+    }();
+    return ladder;
+}
+
+static int MeterLabelToMain(const std::string& label)
+{
+    if (label == "HAUPTWERK") return MAIN_HAUPTWERK;
+    if (label == "FRONT")     return MAIN_DSP_FRONT;
+    if (label == "SIDE")      return MAIN_DSP_SIDE;
+    if (label == "REAR")      return MAIN_DSP_REAR;
+    return -1;
+}
+
+// True when the Hauptwerk main mode is active with the given sub-mode.
+static bool HwSubActive(int sub)
+{
+    return g_hwMain.load() == MAIN_HAUPTWERK && g_hwMode.load() == sub;
+}
+struct HwAudioValues
+{
+    int masterVolume = 0;   // 0..100
+    int masterDb = 0;       // tenths of dB, -240..+240
+    int front = 0;          // 0..100 %
+    int side = 0;           // 0..100 %
+    int rear = 0;           // 0..100 %
+};
+static std::mutex g_hwDisplayMutex;
+static HwAudioValues g_hwAudio;
+// Set when a new master-volume SysEx arrived; the dial resyncs its CC from it.
+static bool g_hwMasterSysexPending = true;
+static std::map<std::string, int> g_hwDisplayIndexByContext;  // context -> 0..5
 // stays visible even after clipping clears, so the user notices it after
 // playing. Cleared when the user presses the organ key.
 static std::mutex g_clipLatchMutex;
@@ -169,6 +311,7 @@ static std::map<int, bool> g_currentSwitchStateByIndex;
 static std::atomic<bool> g_freezeSwitchStateDuringUnload{ false };
 
 static void PipeSend(const std::string& json);
+static void SendDspReverbTime(int di, float pct);
 static void UpdateAllButtons();
 
 // Background images (base64-encoded PNG data, loaded at startup)
@@ -336,11 +479,10 @@ static bool WsSend(const std::string& json)
         Log("[WS] Send FAILED: %lu  json=%s", err, json.c_str());
         return false;
     }
-    Log("[WS] Send OK (%d bytes): %.200s", (int)json.size(), json.c_str());
     return true;
 }
 
-// ─── SD API commands ────────────────────────────────────────────────────
+// ─── SD API commands
 
 static void SdSetTitle(const std::string& context, const std::string& title, int state = -1)
 {
@@ -379,16 +521,46 @@ static void SdGetSettings(const std::string& context)
     WsSend(json);
 }
 
-static bool SdSwitchToProfile(const std::string& profileName, const std::string& explicitDeviceId = "", int page = -1)
+static bool SdSwitchToProfileOnDevice(const std::string& profileName, const std::string& deviceId, int page)
 {
-    std::string deviceId = explicitDeviceId;
-    if (deviceId.empty())
+    // Stream Deck +XL uses its own bundled "<name> XL" profile (9x4 layout).
+    std::string name = profileName;
     {
         std::lock_guard<std::mutex> dl(g_deviceMutex);
-        deviceId = g_currentDeviceId;
+        auto it = g_deviceTypeById.find(deviceId);
+        if (it != g_deviceTypeById.end() && it->second == kDeviceTypePlusXL)
+            name += " XL";
     }
 
-    if (deviceId.empty())
+    // The optional "page" field (Stream Deck SDK) selects which page of a
+    // multi-page profile to show. Omitted when page < 0.
+    std::string payload = "{\"profile\":\"" + EscapeJson(name) + "\"";
+    if (page >= 0)
+        payload += ",\"page\":" + std::to_string(page);
+    payload += "}";
+
+    std::string json = "{\"event\":\"switchToProfile\",\"context\":\"" + g_pluginUUID +
+        "\",\"device\":\"" + deviceId +
+        "\",\"payload\":" + payload + "}";
+    Log("[SD] SdSwitchToProfile: device=%s profile=%s page=%d", deviceId.c_str(), name.c_str(), page);
+    return WsSend(json);
+}
+
+static bool SdSwitchToProfile(const std::string& profileName, const std::string& explicitDeviceId = "", int page = -1)
+{
+    std::vector<std::string> deviceIds;
+    if (!explicitDeviceId.empty())
+        deviceIds.push_back(explicitDeviceId);
+    else
+    {
+        std::lock_guard<std::mutex> dl(g_deviceMutex);
+        for (const auto& [id, type] : g_deviceTypeById)
+            deviceIds.push_back(id);
+        if (deviceIds.empty() && !g_currentDeviceId.empty())
+            deviceIds.push_back(g_currentDeviceId);
+    }
+
+    if (deviceIds.empty())
     {
         // Device not known yet (pipe state can arrive before willAppear).
         // Queue the switch so it is retried once a device id is available.
@@ -401,18 +573,10 @@ static bool SdSwitchToProfile(const std::string& profileName, const std::string&
         return false;
     }
 
-    // The optional "page" field (Stream Deck SDK) selects which page of a
-    // multi-page profile to show. Omitted when page < 0.
-    std::string payload = "{\"profile\":\"" + EscapeJson(profileName) + "\"";
-    if (page >= 0)
-        payload += ",\"page\":" + std::to_string(page);
-    payload += "}";
-
-    std::string json = "{\"event\":\"switchToProfile\",\"context\":\"" + g_pluginUUID +
-        "\",\"device\":\"" + deviceId +
-        "\",\"payload\":" + payload + "}";
-    Log("[SD] SdSwitchToProfile: device=%s profile=%s page=%d", deviceId.c_str(), profileName.c_str(), page);
-    return WsSend(json);
+    bool ok = true;
+    for (const auto& id : deviceIds)
+        ok = SdSwitchToProfileOnDevice(profileName, id, page) && ok;
+    return ok;
 }
 
 static std::string BuildOrgansPayload()
@@ -501,17 +665,33 @@ static void LoadBackgroundImages()
 
 static std::string XmlEscape(const std::string& s)
 {
+    // Non-ASCII UTF-8 sequences are emitted as numeric character references so
+    // the SVG stays pure ASCII (Stream Deck fails to render raw UTF-8, e.g. "Müller").
     std::string out;
     out.reserve(s.size() + 16);
-    for (char c : s)
+    for (size_t i = 0; i < s.size(); ++i)
     {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c >= 0x80)
+        {
+            int extra = (c >= 0xF0) ? 3 : (c >= 0xE0) ? 2 : (c >= 0xC0) ? 1 : -1;
+            if (extra < 0 || i + extra >= s.size()) continue;  // invalid / truncated byte
+            unsigned int cp = c & (0x3F >> extra);
+            for (int k = 1; k <= extra; ++k)
+                cp = (cp << 6) | (static_cast<unsigned char>(s[i + k]) & 0x3F);
+            i += extra;
+            char buf[16];
+            snprintf(buf, sizeof(buf), "&#x%X;", cp);
+            out += buf;
+            continue;
+        }
         switch (c) {
         case '&':  out += "&amp;"; break;
         case '<':  out += "&lt;"; break;
         case '>':  out += "&gt;"; break;
         case '\'': out += "&apos;"; break;
         case '"':  out += "&quot;"; break;
-        default:   out += c;
+        default:   out += static_cast<char>(c);
         }
     }
     return out;
@@ -736,14 +916,23 @@ static std::string BuildLevelMeterSvg(float level, float dB, const std::string& 
     else
         snprintf(dbBuf, sizeof(dbBuf), "%.1f dB", dB);
 
+    // The Hauptwerk meter acts as a selector for the +XL displays: when active
+    // its caption and border turn green, like a loaded organ key.
+    const int labelMain = MeterLabelToMain(label);
+    const bool hwSelected = (labelMain >= 0) && (labelMain == g_hwMain.load());
+    const std::string borderColor = hwSelected ? "#39d353" : "#2a2f37";
+    const std::string borderWidth = hwSelected ? "6" : "3";
+    const std::string labelColor = hwSelected ? "#39d353" : "#e6edf3";
+    const std::string bgColor = hwSelected ? "#18301f" : "#161a20";
+
     std::string svg = "<svg width='144' height='144' xmlns='http://www.w3.org/2000/svg'>";
     svg += "<rect width='144' height='144' rx='14' fill='#0f1115'/>";
-    svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='#161a20' stroke='#2a2f37' stroke-width='3'/>";
+    svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='" + bgColor + "' stroke='" + borderColor + "' stroke-width='" + borderWidth + "'/>";
     // Small action-type tag so the key is identifiable even with no signal.
     svg += "<rect x='40' y='14' width='64' height='17' rx='8' fill='#1d2630' stroke='#30475e' stroke-width='1'/>";
     svg += "<text x='72' y='26' font-family='Arial' font-size='10' fill='#6ab0ff' text-anchor='middle' font-weight='bold' letter-spacing='1.5'>AUDIO VU</text>";
     // Channel name badge (prominent).
-    svg += "<text x='72' y='52' font-family='Arial' font-size='18' fill='#e6edf3' text-anchor='middle' font-weight='bold' letter-spacing='1'>" + XmlEscape(label) + "</text>";
+    svg += "<text x='72' y='52' font-family='Arial' font-size='18' fill='" + labelColor + "' text-anchor='middle' font-weight='bold' letter-spacing='1'>" + XmlEscape(label) + "</text>";
     // Track background
     svg += "<rect x='" + std::to_string(trackX) + "' y='" + std::to_string(trackY) +
            "' width='" + std::to_string(trackW) + "' height='" + std::to_string(trackH) +
@@ -950,6 +1139,91 @@ static void SdSetImagePng(const std::string& context, const std::string& pngBase
         json += ",\"state\":" + std::to_string(state);
     json += "}}";
     WsSend(json);
+}
+
+// Sends a feedback update to an Encoder (Stream Deck +) touch display. The
+// 'svg' is pushed into the layout's "canvas" pixmap item.
+static void SdSetFeedback(const std::string& context, const std::string& svg)
+{
+    std::string b64 = Base64Encode(svg);
+    std::string payload = "data:image/svg+xml;base64," + b64;
+    std::string json = "{\"event\":\"setFeedback\",\"context\":\"" + context +
+        "\",\"payload\":{\"canvas\":\"" + payload + "\"}}";
+    WsSend(json);
+}
+
+// Builds a 200x100 SVG semicircular gauge for an encoder display. The arc
+// sweeps 270 degrees, from 135 deg (lower-left) clockwise to 45 deg
+// (lower-right), with the filled portion proportional to value/100.
+static std::string BuildGaugeSvg(int value)
+{
+    if (value < 0)   value = 0;
+    if (value > 100) value = 100;
+
+    const double cx = 100.0, cy = 52.0, r = 38.0;
+    const double startDeg = 135.0;        // lower-left
+    const double sweepDeg = 270.0;        // clockwise span
+    const double pi = 3.14159265358979323846;
+
+    // Polar helper: angle measured clockwise from the +X axis, SVG y grows down.
+    auto pointAt = [&](double deg) {
+        double rad = deg * pi / 180.0;
+        double x = cx + r * std::cos(rad);
+        double y = cy + r * std::sin(rad);
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%.2f %.2f", x, y);
+        return std::string(buf);
+    };
+
+    double endDeg    = startDeg + sweepDeg;              // full track end (405)
+    double valDeg    = startDeg + sweepDeg * (value / 100.0);
+
+    // Track (full) and value arcs. Sweep flag = 1 (clockwise), large-arc > 180.
+    std::string track = "M " + pointAt(startDeg) + " A " +
+        std::to_string((int)r) + " " + std::to_string((int)r) +
+        " 0 1 1 " + pointAt(endDeg);
+    std::string filled = "M " + pointAt(startDeg) + " A " +
+        std::to_string((int)r) + " " + std::to_string((int)r) + " 0 " +
+        ((sweepDeg * (value / 100.0) > 180.0) ? "1" : "0") + " 1 " + pointAt(valDeg);
+
+    char valBuf[16];
+    snprintf(valBuf, sizeof(valBuf), "%d", value);
+
+    // Scale labels and tick marks at 0/25/50/75/100 so the range is readable.
+    std::string ticks;
+    const int marks[] = { 0, 25, 50, 75, 100 };
+    for (int m : marks)
+    {
+        double deg = startDeg + sweepDeg * (m / 100.0);
+        double rad = deg * pi / 180.0;
+        double ux = std::cos(rad), uy = std::sin(rad);
+        // Short tick straddling the arc.
+        double t1x = cx + (r - 9.0) * ux, t1y = cy + (r - 9.0) * uy;
+        double t2x = cx + (r + 9.0) * ux, t2y = cy + (r + 9.0) * uy;
+        char line[128];
+        snprintf(line, sizeof(line),
+            "<line x1='%.2f' y1='%.2f' x2='%.2f' y2='%.2f' stroke='#6b7480' stroke-width='2'/>",
+            t1x, t1y, t2x, t2y);
+        ticks += line;
+        // Numeric label just inside the tick so it always fits the display.
+        double lx = cx + (r - 16.0) * ux, ly = cy + (r - 16.0) * uy + 4.0;
+        char lbl[160];
+        snprintf(lbl, sizeof(lbl),
+            "<text x='%.2f' y='%.2f' font-family='Arial' font-size='12' fill='#c7ced6' text-anchor='middle'>%d</text>",
+            lx, ly, m);
+        ticks += lbl;
+    }
+
+    std::string svg = "<svg width='200' height='100' xmlns='http://www.w3.org/2000/svg'>";
+    svg += "<rect width='200' height='100' fill='#0f1115'/>";
+    svg += "<path d='" + track + "' fill='none' stroke='#2a2f37' stroke-width='12' stroke-linecap='round'/>";
+    if (value > 0)
+        svg += "<path d='" + filled + "' fill='none' stroke='#21c25a' stroke-width='12' stroke-linecap='round'/>";
+    svg += ticks;
+    svg += "<text x='100' y='62' font-family='Arial' font-size='26' fill='#e6edf3' text-anchor='middle' font-weight='bold'>" +
+           std::string(valBuf) + "</text>";
+    svg += "</svg>";
+    return svg;
 }
 
 // Loads (and caches) a church thumbnail PNG from the plugin's IR_thumbnails folder.
@@ -1282,6 +1556,459 @@ static std::string ResolveButtonTitle(int organIndex, const std::string& cachedO
     return "ORGAN " + std::to_string(organIndex);
 }
 
+// ─── Hauptwerk +XL encoder displays (200x100 each) ─────────────────────────
+
+static std::string HwBar(int x, int y, int w, int h, float frac, const std::string& color, int ticks)
+{
+    if (frac < 0.0f) frac = 0.0f;
+    if (frac > 1.0f) frac = 1.0f;
+    std::string s = "<rect x='" + std::to_string(x) + "' y='" + std::to_string(y) + "' width='" + std::to_string(w) +
+                    "' height='" + std::to_string(h) + "' fill='#2a2d33'/>";
+    int fw = static_cast<int>(w * frac + 0.5f);
+    if (fw > 0)
+        s += "<rect x='" + std::to_string(x) + "' y='" + std::to_string(y) + "' width='" + std::to_string(fw) +
+             "' height='" + std::to_string(h) + "' fill='" + color + "'/>";
+    for (int t = 1; t < ticks; ++t)
+    {
+        int tx = x + (w * t) / ticks;
+        s += "<rect x='" + std::to_string(tx) + "' y='" + std::to_string(y + h + 3) + "' width='1' height='4' fill='#4a4f57'/>";
+    }
+    return s;
+}
+
+static std::string HwSvgOpen()
+{
+    return "<svg width='200' height='100' xmlns='http://www.w3.org/2000/svg'>"
+           "<rect width='200' height='100' fill='#141518'/>";
+}
+
+static std::string BuildHwMasterVolumeSvg(int vol)
+{
+    std::string s = HwSvgOpen();
+    s += "<text x='12' y='20' font-family='Arial' font-size='12' font-weight='bold' fill='#8a8f98' letter-spacing='1'>MASTER</text>";
+    s += "<text x='12' y='33' font-family='Arial' font-size='11' fill='#c9ced6'>VOLUME</text>";
+    s += "<text x='190' y='20' font-family='Arial' font-size='11' fill='#8a8f98' text-anchor='end'>HAUPTWERK</text>";
+    s += "<text x='100' y='62' font-family='Arial' font-size='30' font-weight='bold' fill='#ffffff' text-anchor='middle'>" + std::to_string(vol) + "</text>";
+    s += HwBar(12, 76, 176, 7, vol / 100.0f, "#21b07a", 8);
+    return s + "</svg>";
+}
+
+static std::string BuildHwMasterDbSvg(int dbTenths)
+{
+    std::string s = HwSvgOpen();
+    s += "<text x='12' y='20' font-family='Arial' font-size='12' font-weight='bold' fill='#8a8f98' letter-spacing='1'>MASTER</text>";
+    s += "<text x='12' y='33' font-family='Arial' font-size='11' fill='#c9ced6'>DECIBEL</text>";
+    s += "<text x='190' y='20' font-family='Arial' font-size='11' fill='#8a8f98' text-anchor='end'>HAUPTWERK</text>";
+    char vbuf[16];
+    snprintf(vbuf, sizeof(vbuf), dbTenths > 0 ? "+%.1f" : "%.1f", dbTenths / 10.0);
+    std::string val = vbuf;
+    s += "<text x='100' y='62' font-family='Arial' font-size='30' font-weight='bold' fill='#f2a33a' text-anchor='middle'>" + val + "</text>";
+    s += "<text x='160' y='62' font-family='Arial' font-size='14' fill='#c9ced6'>dB</text>";
+    // Centre-zero bar (-24 .. +24 dB).
+    const int x = 12, y = 76, w = 176, h = 7;
+    const float minDb = -24.0f, maxDb = 24.0f;
+    int zx = x + static_cast<int>(w * (0.0f - minDb) / (maxDb - minDb));
+    float f = (dbTenths / 10.0f - minDb) / (maxDb - minDb);
+    if (f < 0.0f) f = 0.0f;
+    if (f > 1.0f) f = 1.0f;
+    int vx = x + static_cast<int>(w * f);
+    s += "<rect x='" + std::to_string(x) + "' y='" + std::to_string(y) + "' width='" + std::to_string(w) + "' height='" + std::to_string(h) + "' fill='#2a2d33'/>";
+    int a = (std::min)(zx, vx), b = (std::max)(zx, vx);
+    if (b > a)
+        s += "<rect x='" + std::to_string(a) + "' y='" + std::to_string(y) + "' width='" + std::to_string(b - a) + "' height='" + std::to_string(h) + "' fill='#f2a33a'/>";
+    s += "<rect x='" + std::to_string(zx - 1) + "' y='" + std::to_string(y - 6) + "' width='2' height='" + std::to_string(h + 12) + "' fill='#ffffff'/>";
+    for (int t = 1; t < 8; ++t)
+        s += "<rect x='" + std::to_string(x + (w * t) / 8) + "' y='" + std::to_string(y + h + 3) + "' width='1' height='4' fill='#4a4f57'/>";
+    return s + "</svg>";
+}
+
+// side: 0 = front (top speakers lit), 1 = side (left/right lit), 2 = rear (bottom lit).
+static std::string BuildHwSpeakerSvg(const std::string& title, const std::string& color, int side, int pct)
+{
+    std::string s = HwSvgOpen();
+    s += "<text x='12' y='20' font-family='Arial' font-size='13' font-weight='bold' fill='" + color + "' letter-spacing='1.5'>" + title + "</text>";
+    // Room outline with the listener dot.
+    s += "<rect x='14' y='30' width='42' height='38' rx='5' fill='none' stroke='#5a5f68' stroke-width='1.5'/>";
+    s += "<circle cx='35' cy='49' r='2.5' fill='#8a8f98'/>";
+    auto spk = [&](int x, int y, int w, int h, bool lit) {
+        s += "<rect x='" + std::to_string(x) + "' y='" + std::to_string(y) + "' width='" + std::to_string(w) + "' height='" +
+             std::to_string(h) + "' rx='2' fill='" + (lit ? color : std::string("#3a3e45")) + "'/>";
+    };
+    spk(19, 27, 10, 6, side == 0); spk(41, 27, 10, 6, side == 0);    // front
+    spk(11, 37, 6, 10, side == 1); spk(53, 37, 6, 10, side == 1);    // side L/R
+    spk(19, 65, 10, 6, side == 2); spk(41, 65, 10, 6, side == 2);    // rear
+    s += "<text x='140' y='62' font-family='Arial' font-size='30' font-weight='bold' fill='#ffffff' text-anchor='end'>" + std::to_string(pct) + "</text>";
+    s += "<text x='160' y='62' font-family='Arial' font-size='14' fill='#c9ced6'>%</text>";
+    s += HwBar(12, 80, 176, 6, pct / 100.0f, color, 1);
+    return s + "</svg>";
+}
+
+static std::string HwModeName(int mode)
+{
+    switch (mode)
+    {
+    case HW_MODE_PITCH:  return "PITCH";
+    case HW_MODE_PLAYER: return "PLAYER";
+    default:             return "AUDIO";
+    }
+}
+
+static std::string DspSubName(int sub)
+{
+    switch (sub)
+    {
+    case DSP_SUB_REVERB: return "REVERB";
+    case DSP_SUB_EQ:     return "EQ";
+    default:             return "AUDIO";
+    }
+}
+
+static std::string MainModeName(int main)
+{
+    switch (main)
+    {
+    case MAIN_DSP_FRONT: return "DSP FRONT";
+    case MAIN_DSP_SIDE:  return "DSP SIDE";
+    case MAIN_DSP_REAR:  return "DSP REAR";
+    default:             return "HAUPTWERK";
+    }
+}
+
+// Sub-mode caption of the active main mode (e.g. "AUDIO", "REVERB").
+static std::string CurrentSubName()
+{
+    int main = g_hwMain.load();
+    if (main == MAIN_HAUPTWERK) return HwModeName(g_hwMode.load());
+    return DspSubName(g_dspSub[main - 1].load());
+}
+
+static std::string BuildHwOrganModeSvg(const std::string& organName, int mode)
+{
+    std::string s = HwSvgOpen();
+    s += "<rect x='14' y='14' width='30' height='70' fill='#3a3c40'/>";
+    s += "<rect x='156' y='14' width='30' height='70' fill='#3a3c40'/>";
+    s += "<rect x='44' y='4' width='112' height='92' fill='#000000' stroke='#3a3c40' stroke-width='1'/>";
+    s += "<rect x='50' y='10' width='100' height='54' fill='#3a3c40'/>";
+    // Organ name, wrapped on up to two lines.
+    std::string name = organName.empty() ? std::string("---") : organName;
+    std::string l1 = name, l2;
+    if (name.size() > 14)
+    {
+        size_t cut = name.rfind(' ', 14);
+        if (cut == std::string::npos || cut == 0) cut = 14;
+        l1 = name.substr(0, cut);
+        l2 = name.substr(cut + (name[cut] == ' ' ? 1 : 0));
+        if (l2.size() > 15) l2 = l2.substr(0, 14) + "...";
+    }
+    if (l2.empty())
+        s += "<text x='100' y='42' font-family='Arial' font-size='13' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
+    else
+    {
+        s += "<text x='100' y='33' font-family='Arial' font-size='13' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
+        s += "<text x='100' y='51' font-family='Arial' font-size='13' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l2) + "</text>";
+    }
+    (void)mode;
+    std::string modeText = g_hwMain.load() == MAIN_HAUPTWERK ? CurrentSubName()
+                                                             : MainModeName(g_hwMain.load()) + " - " + CurrentSubName();
+    s += "<text x='100' y='86' font-family='Arial' font-size='15' fill='#f5c518' text-anchor='middle'>" + modeText + "</text>";
+    return s + "</svg>";
+}
+
+static std::string BuildHwPendingSvg(int mode)
+{
+    (void)mode;
+    std::string s = HwSvgOpen();
+    s += "<text x='100' y='46' font-family='Arial' font-size='13' fill='#8a8f98' text-anchor='middle'>" + MainModeName(g_hwMain.load()) + "</text>";
+    s += "<text x='100' y='66' font-family='Arial' font-size='14' fill='#5a5f68' text-anchor='middle'>" + CurrentSubName() + "</text>";
+    return s + "</svg>";
+}
+
+static std::string ResolveButtonTitle(int organIndex, const std::string& cachedOrganName);
+
+// DSP REVERB display 0: Reverb Time (1..150 %).
+static std::string BuildDspReverbTimeSvg(const std::string& dspName, bool known, float pct)
+{
+    std::string s = HwSvgOpen();
+    s += "<text x='12' y='20' font-family='Arial' font-size='12' font-weight='bold' fill='#8a8f98' letter-spacing='1'>REVERB</text>";
+    s += "<text x='12' y='33' font-family='Arial' font-size='11' fill='#c9ced6'>TIME</text>";
+    s += "<text x='190' y='20' font-family='Arial' font-size='11' fill='#8a8f98' text-anchor='end'>" + dspName + "</text>";
+    char vbuf[16];
+    if (!known) snprintf(vbuf, sizeof(vbuf), "--");
+    else        snprintf(vbuf, sizeof(vbuf), "%.1f", pct);
+    s += "<text x='100' y='62' font-family='Arial' font-size='30' font-weight='bold' fill='#b07cf0' text-anchor='middle'>" + std::string(vbuf) + "</text>";
+    s += "<text x='166' y='62' font-family='Arial' font-size='14' fill='#c9ced6'>%</text>";
+    const int x = 12, y = 76, w = 176, h = 7;
+    float f = known ? (pct - 1.0f) / 149.0f : 0.0f;
+    if (f < 0.0f) f = 0.0f;
+    if (f > 1.0f) f = 1.0f;
+    int mx = x + static_cast<int>(w * (100.0f - 1.0f) / 149.0f);   // 100 % mark
+    s += "<rect x='" + std::to_string(x) + "' y='" + std::to_string(y) + "' width='" + std::to_string(w) + "' height='" + std::to_string(h) + "' fill='#2a2d33'/>";
+    int fw = static_cast<int>(w * f);
+    if (fw > 0)
+        s += "<rect x='" + std::to_string(x) + "' y='" + std::to_string(y) + "' width='" + std::to_string(fw) + "' height='" + std::to_string(h) + "' fill='#b07cf0'/>";
+    s += "<rect x='" + std::to_string(mx - 1) + "' y='" + std::to_string(y - 6) + "' width='2' height='" + std::to_string(h + 12) + "' fill='#ffffff'/>";
+    return s + "</svg>";
+}
+
+// DSP AUDIO display 0: Master IN Level (-144..+24 dB, bar shows -60..+24).
+static std::string BuildDspMasterInSvg(const std::string& dspName, bool known, float db)
+{
+    std::string s = HwSvgOpen();
+    s += "<text x='12' y='20' font-family='Arial' font-size='12' font-weight='bold' fill='#8a8f98' letter-spacing='1'>MASTER IN</text>";
+    s += "<text x='12' y='33' font-family='Arial' font-size='11' fill='#c9ced6'>LEVEL</text>";
+    s += "<text x='190' y='20' font-family='Arial' font-size='11' fill='#8a8f98' text-anchor='end'>" + dspName + "</text>";
+    char vbuf[16];
+    if (!known)                snprintf(vbuf, sizeof(vbuf), "--");
+    else if (db <= -143.95f)   snprintf(vbuf, sizeof(vbuf), "-inf");
+    else                       snprintf(vbuf, sizeof(vbuf), db > 0.05f ? "+%.1f" : "%.1f", db);
+    s += "<text x='100' y='62' font-family='Arial' font-size='30' font-weight='bold' fill='#3ab0f2' text-anchor='middle'>" + std::string(vbuf) + "</text>";
+    s += "<text x='166' y='62' font-family='Arial' font-size='14' fill='#c9ced6'>dB</text>";
+    const int x = 12, y = 76, w = 176, h = 7;
+    const float minDb = -60.0f, maxDb = 24.0f;
+    int zx = x + static_cast<int>(w * (0.0f - minDb) / (maxDb - minDb));
+    float f = known ? (db - minDb) / (maxDb - minDb) : 0.0f;
+    if (f < 0.0f) f = 0.0f;
+    if (f > 1.0f) f = 1.0f;
+    s += "<rect x='" + std::to_string(x) + "' y='" + std::to_string(y) + "' width='" + std::to_string(w) + "' height='" + std::to_string(h) + "' fill='#2a2d33'/>";
+    int fw = static_cast<int>(w * f);
+    if (fw > 0)
+        s += "<rect x='" + std::to_string(x) + "' y='" + std::to_string(y) + "' width='" + std::to_string(fw) + "' height='" + std::to_string(h) + "' fill='#3ab0f2'/>";
+    s += "<rect x='" + std::to_string(zx - 1) + "' y='" + std::to_string(y - 6) + "' width='2' height='" + std::to_string(h + 12) + "' fill='#ffffff'/>";
+    return s + "</svg>";
+}
+
+static std::string BuildHwDisplaySvg(int displayIndex)
+{
+    int mode = g_hwMode.load();
+    if (displayIndex == 5)
+    {
+        int loaded;
+        {
+            std::lock_guard<std::mutex> sl(g_stateMutex);
+            loaded = g_loadedOrganIndex;
+        }
+        std::string name = loaded > 0 ? ResolveButtonTitle(loaded, "") : std::string();
+        return BuildHwOrganModeSvg(name, mode);
+    }
+    {
+        int main = g_hwMain.load();
+        if (main != MAIN_HAUPTWERK && displayIndex == 0 && g_dspSub[main - 1].load() == DSP_SUB_AUDIO)
+        {
+            DspAudioValues dv;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                dv = g_dspAudio[main - 1];
+            }
+            return BuildDspMasterInSvg(MainModeName(main), dv.masterInKnown, dv.masterInDb);
+        }
+        if (main != MAIN_HAUPTWERK && displayIndex == 0 && g_dspSub[main - 1].load() == DSP_SUB_REVERB)
+        {
+            DspReverbValues rv;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                rv = g_dspReverb[main - 1];
+            }
+            return BuildDspReverbTimeSvg(MainModeName(main), rv.timeKnown, rv.timePct);
+        }
+    }
+    if (g_hwMain.load() != MAIN_HAUPTWERK || mode != HW_MODE_AUDIO)
+        return BuildHwPendingSvg(mode);  // DSP / Pitch / Player layouts to be defined
+
+    HwAudioValues v;
+    {
+        std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+        v = g_hwAudio;
+    }
+    switch (displayIndex)
+    {
+    case 0: return BuildHwMasterVolumeSvg(v.masterVolume);
+    case 1: return BuildHwMasterDbSvg(v.masterDb);
+    case 2: return BuildHwSpeakerSvg("FRONT", "#21b07a", 0, v.front);
+    case 3: return BuildHwSpeakerSvg("SIDE", "#8a7cf0", 1, v.side);
+    case 4: return BuildHwSpeakerSvg("REAR", "#e5603a", 2, v.rear);
+    default: return BuildHwPendingSvg(mode);
+    }
+}
+
+static std::map<std::string, std::string> g_hwLastSvgByContext;
+
+// System status panel (AhlbornBridge XL profile, no organ loaded). The six
+// encoder displays form one 1200x100 panel; each segment shows its slice.
+static std::map<std::string, int> g_statusDisplayByContext;
+
+static std::string BuildStatusPanelSvg(int segment)
+{
+    bool pipe = g_pipeConnected.load();
+    bool console = false, hw = false;
+    int loaded = 0;
+    std::string bridgeVer;
+    bool mIn = false, mVirtB = false, bidule = false;
+    int mHwFb = 0, mDisp = 0;
+    {
+        std::lock_guard<std::mutex> sl(g_stateMutex);
+        console = g_consoleConnected;
+        hw = g_hauptwerkRunning;
+        loaded = g_loadedOrganIndex;
+        bridgeVer = g_bridgeVersion;
+        mIn = g_midiConsoleIn; mHwFb = g_midiHwFeedback; mVirtB = g_midiVirtualB;
+        mDisp = g_midiDisplayPort; bidule = g_biduleRunning;
+    }
+
+    struct Cell { const char* label; const char* value; const char* color; };
+    const char* red = "#e5393b", *gray = "#7a828c", *yellow = "#f2c230", *green = "#21b07a";
+    Cell cells[3] = {
+        { "BRIDGE",    pipe ? "CONNECTED" : "OFFLINE",         pipe ? green : red },
+        { "CONSOLE",   !pipe ? "UNKNOWN" : (console ? "ON" : "OFF"), !pipe ? gray : (console ? green : red) },
+        { "HAUPTWERK", !pipe ? "UNKNOWN" : (!hw ? "NOT RUNNING" : (loaded > 0 ? "ORGAN LOADED" : "READY")),
+                       !pipe ? gray : (!hw ? gray : (loaded > 0 ? green : yellow)) },
+    };
+
+    const char* summary;
+    const char* summaryColor;
+    if (!pipe)                 { summary = "AhlbornBridge not connected"; summaryColor = red; }
+    else if (!console && !hw)  { summary = "Switch on the console to start"; summaryColor = gray; }
+    else if (console && !hw)   { summary = "Starting Hauptwerk..."; summaryColor = gray; }
+    else if (hw && loaded <= 0){ summary = "Select an organ"; summaryColor = yellow; }
+    else                       { summary = "Organ loaded"; summaryColor = green; }
+
+    char buf[1024];
+    std::string body;
+    body += "<rect width='1200' height='100' fill='#0f1115'/>";
+
+    // Organ loading: the whole strip becomes a progress bar with the organ name.
+    int loadingIdx = 0, loadingPct = -1;
+    if (pipe && loaded <= 0)
+    {
+        std::vector<OrganEntry> organs;
+        {
+            std::lock_guard<std::mutex> ol(g_organsMutex);
+            organs = g_organs;
+        }
+        int ri = g_realLoadingIndex.load();
+        if (g_realLoadingVisible.load() && ri > 0)
+        {
+            loadingIdx = ri;
+            loadingPct = g_realLoadingProgress.load();
+        }
+        else
+        {
+            for (const auto& o : organs)
+            {
+                int p = -1;
+                if (IsOrganLoading(o.index, &p)) { loadingIdx = o.index; loadingPct = p; break; }
+            }
+        }
+        if (loadingIdx > 0)
+        {
+            std::string name = "Organ " + std::to_string(loadingIdx);
+            for (const auto& o : organs)
+                if (o.index == loadingIdx) { name = o.name; break; }
+            if (loadingPct < 0) loadingPct = 0;
+            if (loadingPct > 100) loadingPct = 100;
+            int barW = 1120 * loadingPct / 100;
+            snprintf(buf, sizeof(buf),
+                "<text x='40' y='34' font-family='Arial' font-size='15' font-weight='bold' fill='#8a929c'>LOADING</text>"
+                "<text x='1160' y='34' font-family='Arial' font-size='22' font-weight='bold' fill='#f2c230' text-anchor='end'>%d %%</text>"
+                "<rect x='40' y='48' width='1120' height='28' rx='6' fill='#22272e'/>"
+                "<rect x='40' y='48' width='%d' height='28' rx='6' fill='#f2c230'/>",
+                loadingPct, barW);
+            body += buf;
+            body += "<text x='140' y='34' font-family='Arial' font-size='22' font-weight='bold' fill='#ffffff'>" + XmlEscape(name) + "</text>";
+        }
+    }
+
+    for (int i = 0; i < 3 && loadingIdx <= 0; ++i)
+    {
+        int x0 = i * 400;
+        if (i > 0)
+        {
+            snprintf(buf, sizeof(buf), "<line x1='%d' y1='6' x2='%d' y2='40' stroke='#2a2f36' stroke-width='2'/>", x0, x0);
+            body += buf;
+        }
+        snprintf(buf, sizeof(buf),
+            "<circle cx='%d' cy='23' r='10' fill='%s'/>"
+            "<text x='%d' y='17' font-family='Arial' font-size='12' font-weight='bold' fill='#8a929c'>%s</text>"
+            "<text x='%d' y='37' font-family='Arial' font-size='18' font-weight='bold' fill='%s'>%s</text>",
+            x0 + 60, cells[i].color,
+            x0 + 82, cells[i].label,
+            x0 + 82, cells[i].color, cells[i].value);
+        body += buf;
+    }
+    if (loadingIdx <= 0)
+    {
+        // MIDI ports / Bidule row.
+        struct Dot { const char* label; int st; };  // 0 red, 1 yellow, 2 green
+        Dot dots[5] = {
+            { "CONSOLE IN", mIn ? 2 : 0 }, { "VIRTUAL PORT B", mVirtB ? 2 : 0 }, { "HW FEEDBACK", mHwFb },
+            { "DISPLAY PORT", mDisp }, { "BIDULE", bidule ? 2 : 0 },
+        };
+        snprintf(buf, sizeof(buf), "<rect x='20' y='46' width='1160' height='24' rx='5' fill='#161a20'/>");
+        body += buf;
+        for (int i = 0; i < 5; ++i)
+        {
+            int x0 = 40 + i * 232;
+            const char* c = !pipe ? gray : (dots[i].st == 2 ? green : (dots[i].st == 1 ? yellow : red));
+            snprintf(buf, sizeof(buf),
+                "<circle cx='%d' cy='58' r='6' fill='%s'/>"
+                "<text x='%d' y='63' font-family='Arial' font-size='13' font-weight='bold' fill='#c7ced6'>%s</text>",
+                x0, c, x0 + 14, dots[i].label);
+            body += buf;
+        }
+
+        snprintf(buf, sizeof(buf),
+            "<text x='40' y='93' font-family='Arial' font-size='15' font-weight='bold' fill='%s'>%s</text>",
+            summaryColor, summary);
+        body += buf;
+        std::string ver = std::string("Plugin v") + PLUGIN_VERSION;
+        if (!bridgeVer.empty()) ver = "Bridge v" + XmlEscape(bridgeVer) + "  &#183;  " + ver;
+        body += "<text x='1160' y='93' font-family='Arial' font-size='13' fill='#ffffff' text-anchor='end'>" + ver + "</text>";
+    }
+
+    if (segment < 0) segment = 0;
+    if (segment > 5) segment = 5;
+    snprintf(buf, sizeof(buf),
+        "<svg width='200' height='100' viewBox='%d 0 200 100' xmlns='http://www.w3.org/2000/svg'>",
+        segment * 200);
+    return std::string(buf) + body + "</svg>";
+}
+
+static void UpdateAllHwDisplays()
+{
+    std::map<std::string, int> statusDisplays;
+    {
+        std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+        statusDisplays = g_statusDisplayByContext;
+    }
+    for (const auto& [ctx, idx] : statusDisplays)
+    {
+        std::string svg = BuildStatusPanelSvg(idx);
+        {
+            std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+            auto& last = g_hwLastSvgByContext[ctx];
+            if (last == svg) continue;
+            last = svg;
+        }
+        SdSetFeedback(ctx, svg);
+    }
+
+    std::map<std::string, int> displays;
+    {
+        std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+        displays = g_hwDisplayIndexByContext;
+    }
+    for (const auto& [ctx, idx] : displays)
+    {
+        std::string svg = BuildHwDisplaySvg(idx);
+        {
+            std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+            auto& last = g_hwLastSvgByContext[ctx];
+            if (last == svg) continue;
+            last = svg;
+        }
+        SdSetFeedback(ctx, svg);
+    }
+}
+
 static std::string ResolveSwitchTitle(int switchIndex, const std::string& cachedName)
 {
     if (switchIndex == 0)
@@ -1311,6 +2038,7 @@ static std::string ResolveActiveSensingTitle()
 
 static void UpdateAllButtons()
 {
+    UpdateAllHwDisplays();
     std::lock_guard<std::mutex> lk(g_buttonsMutex);
     int loaded = 0;
     bool loadedUsesVstLink = false;
@@ -1405,8 +2133,6 @@ static void UpdateAllButtons()
         bool requestBlinkOn = ((GetTickCount64() / 350ULL) % 2ULL) == 0ULL;
         bool biduleBlinkPhase = ((GetTickCount64() / 350ULL) % 2ULL) == 0ULL;
         bool forceRequestVisual = (!isSwitchAction && !isActiveSensingAction) && (st == 1) && loadedUsesVstLink && g_biduleSplashActive && biduleBlinkPhase;
-        Log("  button ctx=%.30s organIndex=%d title=%s state=%d request=%d loading=%d progress=%d biduleSplash=%d",
-            ctx.c_str(), effectiveOrganIndex, title.c_str(), st, (int)isRequest, (int)isLoading, loadingProgress, (int)g_biduleSplashActive);
         std::string svg = isActiveSensingAction
             ? BuildConsolePowerButtonSvg(title, st == 1)
             : (isSwitchAction
@@ -1570,6 +2296,15 @@ static void UpdateButtonForContext(const std::string& context, int organIndex)
 }
 
 // ─── Named pipe communication
+
+static void SendDspReverbTime(int di, float pct)
+{
+    char vbuf[32];
+    snprintf(vbuf, sizeof(vbuf), "%.6f", RvrbTimePctToValue(pct));
+    PipeSend(std::string("{\"type\":\"biduleOscFloat\",\"address\":\"/") + DspIndexToTarget(di) +
+             "/RvrbTime\",\"value\":" + vbuf + "}");
+    Log("[SD] hwdisplay: %s Reverb Time -> %.0f %% (%s)", DspIndexToTarget(di), pct, vbuf);
+}
 
 static void PipeSend(const std::string& json)
 {
@@ -1816,7 +2551,8 @@ static void RefreshIrChurchHighlights()
 
 static void HandlePipeMessage(const std::string& msg)
 {
-    Log("[Pipe] HandlePipeMessage: %.200s", msg.c_str());
+    if (msg.find("\"state\"") == std::string::npos && msg.find("\"level") == std::string::npos)
+        Log("[Pipe] HandlePipeMessage: %.200s", msg.c_str());
     if (msg.find("\"organs\"") != std::string::npos && msg.find("\"list\"") != std::string::npos)
     {
         ParseOrganList(msg);
@@ -1826,16 +2562,26 @@ static void HandlePipeMessage(const std::string& msg)
         // Highlight the IR church button matching "church" (empty = clear all).
         std::string church = JsonExtractString(msg, "church");
         int page = JsonExtractInt(msg, "page");
+        bool changed = false;
         {
             std::lock_guard<std::mutex> hl(g_highlightedChurchMutex);
+            changed = (g_highlightedChurch != church);
             g_highlightedChurch = church;
         }
-        Log("[Pipe] churchHighlight: '%s' page=%d", church.c_str(), page);
+        static int s_lastChurchPage = -1;
+        Log("[Pipe] churchHighlight: '%s' page=%d changed=%d", church.c_str(), page, (int)changed);
         // If the church lives on a different page of the OrganLoaded profile,
         // jump straight to it so the highlighted button is visible. willAppear
-        // on the new page will render it already highlighted.
-        if (!church.empty() && page >= 0)
+        // on the new page will render it already highlighted. Repeated OSC
+        // updates for the same church must not re-switch: every switchToProfile
+        // reloads the profile and resets all keys/encoder displays.
+        if (!church.empty() && page >= 0 && (changed || page != s_lastChurchPage))
+        {
+            s_lastChurchPage = page;
             SdSwitchToProfile(kOrganLoadedProfile, "", page);
+        }
+        if (church.empty())
+            s_lastChurchPage = -1;
         RefreshIrChurchHighlights();
     }
     else if (msg.find("\"dspValue\"") != std::string::npos)
@@ -1844,7 +2590,38 @@ static void HandlePipeMessage(const std::string& msg)
         // Currently used to drive the horizontal audio level (VU) meter button.
         std::string dsp = JsonExtractString(msg, "dsp");
         std::string param = JsonExtractString(msg, "param");
-        if (param == "Level" && !dsp.empty())
+        if (param == "RvrbTime")
+        {
+            int di = DspTargetToIndex(dsp);
+            if (di >= 0)
+            {
+                float raw = JsonExtractFloat(msg, "value", 0.642857f);
+                float pct = RvrbTimeToPct(raw);
+                {
+                    std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                    g_dspReverb[di].timeKnown = true;
+                    g_dspReverb[di].timePct = pct;
+                }
+                Log("[SD] %s Reverb Time = %.4f -> %.1f %%", dsp.c_str(), raw, pct);
+                UpdateAllHwDisplays();
+            }
+        }
+        else if (param == "MstInLvl")
+        {
+            int di = DspTargetToIndex(dsp);
+            if (di >= 0)
+            {
+                float db = JsonExtractFloat(msg, "value", -144.0f);
+                {
+                    std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                    g_dspAudio[di].masterInKnown = true;
+                    g_dspAudio[di].masterInDb = db;
+                }
+                Log("[SD] %s Master IN Level = %.2f dB", dsp.c_str(), db);
+                UpdateAllHwDisplays();
+            }
+        }
+        else if (param == "Level" && !dsp.empty())
         {
             float dB = JsonExtractFloat(msg, "value", -60.0f);
             // Map dB (-60..+6) to a normalized 0..1 bar fraction (66 dB span).
@@ -1970,6 +2747,35 @@ static void HandlePipeMessage(const std::string& msg)
         if (audioClipping < 0) audioClipping = 0;
         if (audioClipping > 2) audioClipping = 2;
         g_audioClipping.store(audioClipping);
+        if (msg.find("\"masterVolume\"") != std::string::npos)
+        {
+            int masterVolume = JsonExtractInt(msg, "masterVolume");
+            if (masterVolume < 0) masterVolume = 0;
+            if (masterVolume > 100) masterVolume = 100;
+            bool volumeChanged = false;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                volumeChanged = (g_hwAudio.masterVolume != masterVolume);
+                if (volumeChanged)
+                    g_hwMasterSysexPending = true;
+                g_hwAudio.masterVolume = masterVolume;
+            }
+            if (volumeChanged)
+            {
+                // New master volume SysEx: clear the red peak-hold markers.
+                std::lock_guard<std::mutex> ml(g_levelByChannelMutex);
+                for (auto& [ch, peak] : g_peakHoldByChannel)
+                    peak = -60.0f;
+            }
+        }
+        if (msg.find("\"masterDbTenths\"") != std::string::npos)
+        {
+            int dbt = JsonExtractInt(msg, "masterDbTenths");
+            if (dbt < -240) dbt = -240;
+            if (dbt > 240) dbt = 240;
+            std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+            g_hwAudio.masterDb = dbt;
+        }
         if (audioClipping >= 2)
         {
             StartClipBlinkIfNeeded();
@@ -1991,6 +2797,13 @@ static void HandlePipeMessage(const std::string& msg)
             g_consoleConnected = consoleConnected;
             g_hauptwerkRunning = hauptwerkRunning;
             g_biduleSplashActive = biduleSplashActive;
+            std::string bv = JsonExtractString(msg, "appVersion");
+            if (!bv.empty()) g_bridgeVersion = bv;
+            g_midiConsoleIn = msg.find("\"midiConsoleIn\":true") != std::string::npos;
+            g_midiHwFeedback = JsonExtractInt(msg, "midiHwFeedback");
+            g_midiVirtualB = msg.find("\"midiVirtualB\":true") != std::string::npos;
+            g_midiDisplayPort = JsonExtractInt(msg, "midiDisplayPort");
+            g_biduleRunning = msg.find("\"biduleRunning\":true") != std::string::npos;
         }
         if (loaded > 0)
         {
@@ -2001,6 +2814,13 @@ static void HandlePipeMessage(const std::string& msg)
             CompleteOrganLoadingProgress(loaded);
 
             g_freezeSwitchStateDuringUnload.store(false);
+
+            if (previousLoaded != loaded)
+            {
+                // New organ loaded: start in Hauptwerk main mode (key 28 highlighted).
+                g_hwMain = MAIN_HAUPTWERK;
+                UpdateAllHwDisplays();
+            }
         }
         else if (loadingIndex > 0 && loadingVisible)
         {
@@ -2028,6 +2848,13 @@ static void HandlePipeMessage(const std::string& msg)
                 CompleteOrganLoadingProgress(prevLoading);
         }
 
+        if (previousLoaded > 0 && loaded == 0)
+        {
+            // Organ unloaded: drop its DSP values; Bidule resends them on next load.
+            std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+            for (auto& d : g_dspAudio) d = DspAudioValues{};
+            for (auto& r : g_dspReverb) r = DspReverbValues{};
+        }
         if (previousLoaded > 0 && previousLoaded != loaded)
             CompleteOrganLoadingProgress(previousLoaded);
 
@@ -2067,8 +2894,15 @@ static void HandlePipeMessage(const std::string& msg)
 
         if (loaded > 0 && previousLoaded != loaded)
             UpdateAllButtons();
-        Log("[Pipe] State update: loadedIndex=%d loadingIndex=%d loadingProgress=%d loadingVisible=%d biduleSplashActive=%d vstLink=%d consoleConnected=%d hauptwerkRunning=%d",
-            loaded, loadingIndex, loadingProgress, (int)loadingVisible, (int)biduleSplashActive, (int)((loaded > 0) && vstLink), (int)consoleConnected, (int)hauptwerkRunning);
+        static std::string s_lastStateLog;
+        char stateBuf[256];
+        snprintf(stateBuf, sizeof(stateBuf), "loadedIndex=%d loadingIndex=%d loadingVisible=%d biduleSplashActive=%d vstLink=%d consoleConnected=%d hauptwerkRunning=%d",
+            loaded, loadingIndex, (int)loadingVisible, (int)biduleSplashActive, (int)((loaded > 0) && vstLink), (int)consoleConnected, (int)hauptwerkRunning);
+        if (s_lastStateLog != stateBuf)
+        {
+            s_lastStateLog = stateBuf;
+            Log("[Pipe] State update: %s", stateBuf);
+        }
         UpdateAllButtons();
     }
 }
@@ -2115,6 +2949,22 @@ static void PipeReaderThread()
                 {
                     ok = GetOverlappedResult(pipe, &readOv, &bytesRead, FALSE);
                     break;
+                }
+                // Status panel visible: poll the bridge state every 5 s so the
+                // MIDI port activity dots stay current.
+                {
+                    static ULONGLONG s_lastStatusPoll = 0;
+                    bool hasStatus;
+                    {
+                        std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                        hasStatus = !g_statusDisplayByContext.empty();
+                    }
+                    ULONGLONG now = GetTickCount64();
+                    if (hasStatus && now - s_lastStatusPoll >= 5000)
+                    {
+                        s_lastStatusPoll = now;
+                        PipeSend("{\"type\":\"getState\"}");
+                    }
                 }
                 // Timeout — loop back to check g_running
             }
@@ -2567,6 +3417,50 @@ static void HandleSdEvent(const std::string& json)
             return;
         }
 
+        if (action == "com.ahlbornbridge.hwdisplay")
+        {
+            // Hauptwerk +XL encoder display: 0-4 values, 5 organ name + mode.
+            int displayIndex = JsonExtractInt(settings, "displayIndex");
+            if (displayIndex < 0 || displayIndex > 5) displayIndex = 0;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                g_hwDisplayIndexByContext[context] = displayIndex;
+                g_hwLastSvgByContext.erase(context);
+            }
+            SdSetFeedback(context, BuildHwDisplaySvg(displayIndex));
+            return;
+        }
+
+        if (action == "com.ahlbornbridge.status")
+        {
+            // System status panel spanning the six +XL encoder displays.
+            int displayIndex = JsonExtractInt(settings, "displayIndex");
+            if (displayIndex < 0 || displayIndex > 5) displayIndex = 0;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                g_statusDisplayByContext[context] = displayIndex;
+                g_hwLastSvgByContext.erase(context);
+            }
+            SdSetFeedback(context, BuildStatusPanelSvg(displayIndex));
+            return;
+        }
+
+        if (action == "com.ahlbornbridge.gauge")
+        {
+            // Test semicircular gauge dial (Encoder). Render the current value.
+            int value = 0;
+            {
+                std::lock_guard<std::mutex> gl(g_gaugeMutex);
+                auto it = g_gaugeValueByContext.find(context);
+                if (it != g_gaugeValueByContext.end())
+                    value = it->second;
+                else
+                    g_gaugeValueByContext[context] = 0;
+            }
+            SdSetFeedback(context, BuildGaugeSvg(value));
+            return;
+        }
+
         {
             std::lock_guard<std::mutex> lk(g_buttonsMutex);
             ButtonInfo info;
@@ -2647,18 +3541,201 @@ static void HandleSdEvent(const std::string& json)
             }).detach();
         }
     }
+    else if (event == "dialRotate" && action == "com.ahlbornbridge.hwdisplay")
+    {
+        // Only dial 5 is interactive: rotation cycles Audio -> Pitch -> Player.
+        std::string payload = JsonExtractObject(json, "payload");
+        int ticks = JsonExtractInt(payload, "ticks");
+        int displayIndex = -1;
+        {
+            std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+            auto it = g_hwDisplayIndexByContext.find(context);
+            if (it != g_hwDisplayIndexByContext.end()) displayIndex = it->second;
+        }
+        if (displayIndex == 0 && ticks != 0 && HwSubActive(HW_MODE_AUDIO))
+        {
+            // Master volume: send RPN 00/01 on ch10 (0..100) to Hauptwerk. The
+            // display is updated by Hauptwerk's SysEx feedback (Display Port).
+            static int s_masterCc = 0;
+            {
+                // Resync with the last SysEx value (e.g. slider moved manually).
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                if (g_hwMasterSysexPending)
+                {
+                    s_masterCc = g_hwAudio.masterVolume;
+                    g_hwMasterSysexPending = false;
+                }
+                int cc = s_masterCc + ticks;
+                if (cc < 0) cc = 0;
+                if (cc > 100) cc = 100;
+                s_masterCc = cc;
+            }
+            int cc = s_masterCc;
+            // LSB proportional to the value (0 -> 00, 100 -> 7F) so Hauptwerk's
+            // 14-bit reading maps 100 to full scale instead of ~99.
+            int fine = (cc * 127 + 50) / 100;
+            PipeSend("{\"type\":\"hwRpn\",\"channel\":10,\"msb\":0,\"lsb\":1,\"value\":" + std::to_string(cc) +
+                     ",\"fine\":" + std::to_string(fine) + "}");
+            Log("[SD] hwdisplay: master volume RPN 00/01 value=%d", cc);
+        }
+        if (displayIndex == 1 && ticks != 0 && HwSubActive(HW_MODE_AUDIO))
+        {
+            // Master dB: one Hauptwerk inc/dec SysEx per tick (02 = inc, 01 = dec).
+            int value = ticks > 0 ? 2 : 1;
+            int count = ticks > 0 ? ticks : -ticks;
+            PipeSend("{\"type\":\"hwDbStep\",\"value\":" + std::to_string(value) + ",\"count\":" + std::to_string(count) + "}");
+            Log("[SD] hwdisplay: master dB %s x%d", value == 2 ? "inc" : "dec", count);
+        }
+        if (displayIndex == 0 && ticks != 0 && g_hwMain.load() != MAIN_HAUPTWERK &&
+            g_dspSub[g_hwMain.load() - 1].load() == DSP_SUB_AUDIO)
+        {
+            // DSP Master IN Level: step along the dB ladder and send the fader value.
+            int di = g_hwMain.load() - 1;
+            const auto& ladder = MstInLvlLadder();
+            float db;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                float cur = g_dspAudio[di].masterInKnown ? g_dspAudio[di].masterInDb : 0.0f;
+                // Snap to the nearest ladder entry, then move by the ticks.
+                int idx = 0;
+                for (int i = 1; i < (int)ladder.size(); ++i)
+                    if (fabsf(ladder[i] - cur) < fabsf(ladder[idx] - cur)) idx = i;
+                idx += ticks;
+                if (idx < 0) idx = 0;
+                if (idx >= (int)ladder.size()) idx = (int)ladder.size() - 1;
+                db = ladder[idx];
+                g_dspAudio[di].masterInKnown = true;
+                g_dspAudio[di].masterInDb = db;
+            }
+            float x = MstInLvlDbToValue(db);
+            char vbuf[32];
+            snprintf(vbuf, sizeof(vbuf), "%.6f", x);
+            PipeSend(std::string("{\"type\":\"biduleOscFloat\",\"address\":\"/") + DspIndexToTarget(di) +
+                     "/MstInLvl\",\"value\":" + vbuf + "}");
+            Log("[SD] hwdisplay: %s Master IN -> %.1f dB (%s)", DspIndexToTarget(di), db, vbuf);
+            UpdateAllHwDisplays();
+        }
+        if (displayIndex == 0 && ticks != 0 && g_hwMain.load() != MAIN_HAUPTWERK &&
+            g_dspSub[g_hwMain.load() - 1].load() == DSP_SUB_REVERB)
+        {
+            // Reverb Time: 1 % per tick, 2 % per tick when turned fast.
+            int di = g_hwMain.load() - 1;
+            int step = (ticks > 1 || ticks < -1) ? 2 : 1;
+            float pct;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                float cur = g_dspReverb[di].timeKnown ? g_dspReverb[di].timePct : 100.0f;
+                pct = roundf(cur) + static_cast<float>(ticks * step);
+                if (pct < 1.0f)   pct = 1.0f;
+                if (pct > 150.0f) pct = 150.0f;
+                g_dspReverb[di].timeKnown = true;
+                g_dspReverb[di].timePct = pct;
+            }
+            SendDspReverbTime(di, pct);
+            UpdateAllHwDisplays();
+        }
+        if (displayIndex == 5 && ticks != 0)
+        {
+            int main = g_hwMain.load();
+            std::atomic<int>& sub = (main == MAIN_HAUPTWERK) ? g_hwMode : g_dspSub[main - 1];
+            sub = (sub.load() + (ticks > 0 ? 1 : 2)) % 3;
+            Log("[SD] hwdisplay: %s sub-mode -> %s", MainModeName(main).c_str(), CurrentSubName().c_str());
+            UpdateAllHwDisplays();
+        }
+    }
+    else if ((event == "dialDown" || event == "touchTap") && action == "com.ahlbornbridge.hwdisplay")
+    {
+        // Display 1 press: reset master dB to 0 (F0 7D 1B 41 00 F7).
+        int displayIndex = -1;
+        {
+            std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+            auto it = g_hwDisplayIndexByContext.find(context);
+            if (it != g_hwDisplayIndexByContext.end()) displayIndex = it->second;
+        }
+        if (displayIndex == 0 && g_hwMain.load() != MAIN_HAUPTWERK &&
+            g_dspSub[g_hwMain.load() - 1].load() == DSP_SUB_AUDIO)
+        {
+            // Display 0 press in DSP AUDIO: Master IN Level back to 0 dB (0.5).
+            int di = g_hwMain.load() - 1;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                g_dspAudio[di].masterInKnown = true;
+                g_dspAudio[di].masterInDb = 0.0f;
+            }
+            PipeSend(std::string("{\"type\":\"biduleOscFloat\",\"address\":\"/") + DspIndexToTarget(di) +
+                     "/MstInLvl\",\"value\":0.5}");
+            Log("[SD] hwdisplay: %s Master IN reset to 0 dB", DspIndexToTarget(di));
+            UpdateAllHwDisplays();
+        }
+        if (displayIndex == 0 && g_hwMain.load() != MAIN_HAUPTWERK &&
+            g_dspSub[g_hwMain.load() - 1].load() == DSP_SUB_REVERB)
+        {
+            // Display 0 press in DSP REVERB: Reverb Time back to 100 %.
+            int di = g_hwMain.load() - 1;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                g_dspReverb[di].timeKnown = true;
+                g_dspReverb[di].timePct = 100.0f;
+            }
+            SendDspReverbTime(di, 100.0f);
+            UpdateAllHwDisplays();
+        }
+        if (displayIndex == 0 && HwSubActive(HW_MODE_AUDIO))
+        {
+            // Display 0 press: master volume to 100% (RPN 00/01 value 100, fine 7F).
+            PipeSend("{\"type\":\"hwRpn\",\"channel\":10,\"msb\":0,\"lsb\":1,\"value\":100,\"fine\":127}");
+            Log("[SD] hwdisplay: master volume reset to 100");
+        }
+        if (displayIndex == 1 && HwSubActive(HW_MODE_AUDIO))
+        {
+            PipeSend("{\"type\":\"hwDbStep\",\"value\":0,\"count\":1}");
+            Log("[SD] hwdisplay: master dB reset");
+        }
+    }
+    else if (event == "dialRotate")
+    {
+        // Test gauge dial: adjust the stored value and redraw the semicircle.
+        std::string payload = JsonExtractObject(json, "payload");
+        int ticks = JsonExtractInt(payload, "ticks");
+        // Fixed step of 1 per detent, regardless of rotation speed.
+        int step = (ticks > 0) ? 1 : ((ticks < 0) ? -1 : 0);
+        int value = 0;
+        {
+            std::lock_guard<std::mutex> gl(g_gaugeMutex);
+            auto it = g_gaugeValueByContext.find(context);
+            value = (it != g_gaugeValueByContext.end()) ? it->second : 0;
+            value += step;
+            if (value < 0)   value = 0;
+            if (value > 100) value = 100;
+            g_gaugeValueByContext[context] = value;
+        }
+        Log("[SD] dialRotate: ticks=%d -> value=%d", ticks, value);
+        SdSetFeedback(context, BuildGaugeSvg(value));
+    }
+    else if (event == "dialDown" || event == "touchTap")
+    {
+        // Press (or tap) resets the gauge to 0.
+        {
+            std::lock_guard<std::mutex> gl(g_gaugeMutex);
+            g_gaugeValueByContext[context] = 0;
+        }
+        Log("[SD] %s: gauge reset to 0", event.c_str());
+        SdSetFeedback(context, BuildGaugeSvg(0));
+    }
     else if (event == "deviceDidConnect")
     {
         // A Stream Deck device connected. Capture its id so profile switches can
         // run even when no plugin action is currently visible (e.g. the console
         // powers on while another profile is active and willAppear never fires).
         std::string device = JsonExtractString(json, "device");
-        Log("[SD] deviceDidConnect: device=%.60s", device.c_str());
+        int deviceType = JsonExtractInt(json, "type");
+        Log("[SD] deviceDidConnect: device=%.60s type=%d", device.c_str(), deviceType);
         if (!device.empty())
         {
             {
                 std::lock_guard<std::mutex> dl(g_deviceMutex);
                 g_currentDeviceId = device;
+                g_deviceTypeById[device] = deviceType;
             }
             bool runPending = false;
             std::string pendingName;
@@ -2684,6 +3761,12 @@ static void HandleSdEvent(const std::string& json)
         {
             std::lock_guard<std::mutex> lk(g_buttonsMutex);
             g_visibleButtons.erase(context);
+        }
+        {
+            std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+            g_hwDisplayIndexByContext.erase(context);
+            g_statusDisplayByContext.erase(context);
+            g_hwLastSvgByContext.erase(context);
         }
         {
             std::lock_guard<std::mutex> kl(g_keyDownMutex);
@@ -2720,6 +3803,42 @@ static void HandleSdEvent(const std::string& json)
                     ch = it->second.meterChannel;
             }
             if (ch.empty()) ch = "AUDIO_FRONT_L";
+            {
+                std::lock_guard<std::mutex> tl(g_keyDownTimeMutex);
+                g_keyDownTimeByContext[context] = GetTickCount64();
+            }
+            int lpMain = MeterLabelToMain(MeterChannelLabel(ch));
+            if (lpMain > MAIN_HAUPTWERK)
+            {
+                ULONGLONG stamp;
+                {
+                    std::lock_guard<std::mutex> tl(g_keyDownTimeMutex);
+                    stamp = g_keyDownTimeByContext[context];
+                }
+                std::thread([context, lpMain, stamp]() {
+                    Sleep((DWORD)kLongPressMs);
+                    {
+                        std::lock_guard<std::mutex> tl(g_keyDownTimeMutex);
+                        auto it = g_keyDownTimeByContext.find(context);
+                        if (it == g_keyDownTimeByContext.end() || it->second != stamp) return;
+                        g_keyDownTimeByContext.erase(it);
+                    }
+                    int di = lpMain - 1;
+                    g_dspUiOpen[di] = !g_dspUiOpen[di];
+                    PipeSend(std::string("{\"type\":\"dspOpenUi\",\"dsp\":\"") + DspIndexToTarget(di) +
+                             "\",\"open\":" + (g_dspUiOpen[di] ? "1" : "0") + "}");
+                    Log("[SD] long press: %s Open_UI -> %d", DspIndexToTarget(di), g_dspUiOpen[di] ? 1 : 0);
+                }).detach();
+            }
+            int newMain = MeterLabelToMain(MeterChannelLabel(ch));
+            if (newMain >= 0 && newMain != g_hwMain.load())
+            {
+                // Meter keys 28-31 select the +XL main mode.
+                g_hwMain = newMain;
+                Log("[SD] keyDown: main mode -> %s", MainModeName(newMain).c_str());
+                UpdateAllHwDisplays();
+                UpdateAllButtons();
+            }
             float level = 0.0f, dB = -60.0f;
             {
                 std::lock_guard<std::mutex> ml(g_levelByChannelMutex);
@@ -2993,6 +4112,12 @@ static void HandleSdEvent(const std::string& json)
     }
     else if (event == "keyUp")
     {
+        if (action == "com.ahlbornbridge.levelmeter")
+        {
+            std::lock_guard<std::mutex> tl(g_keyDownTimeMutex);
+            g_keyDownTimeByContext.erase(context);
+            return;
+        }
         std::string payload = JsonExtractObject(json, "payload");
         std::string settings = JsonExtractObject(payload, "settings");
         int organIndex = JsonExtractInt(settings, "organIndex");
@@ -3462,7 +4587,35 @@ static bool ParseArgs(int argc, char* argv[])
         }
         else if (arg == "-info" || arg == "--info")
         {
-            if (++i < argc) { /* info JSON — not needed currently */ }
+            if (++i < argc)
+            {
+                // Record every device ({"id":"...", ..., "type":N}) so profile
+                // switches reach all connected devices, including +XL.
+                std::string info = argv[i];
+                size_t pos = info.find("\"devices\"");
+                while (pos != std::string::npos)
+                {
+                    size_t idPos = info.find("\"id\":\"", pos);
+                    if (idPos == std::string::npos) break;
+                    idPos += 6;
+                    size_t idEnd = info.find('"', idPos);
+                    size_t objEnd = info.find('}', idEnd);
+                    // Skip nested "size":{...} object to reach the device's closing brace.
+                    size_t sizePos = info.find("\"size\"", idEnd);
+                    if (sizePos != std::string::npos && sizePos < objEnd)
+                        objEnd = info.find('}', objEnd + 1);
+                    if (idEnd == std::string::npos || objEnd == std::string::npos) break;
+                    std::string obj = info.substr(idPos - 6, objEnd - idPos + 7);
+                    std::string id = info.substr(idPos, idEnd - idPos);
+                    int type = JsonExtractInt(obj, "type");
+                    {
+                        std::lock_guard<std::mutex> dl(g_deviceMutex);
+                        g_deviceTypeById[id] = type;
+                    }
+                    Log("[SD] info device: id=%s type=%d", id.c_str(), type);
+                    pos = objEnd;
+                }
+            }
         }
     }
 
@@ -3475,6 +4628,85 @@ static bool ParseArgs(int argc, char* argv[])
 }
 
 // ─── Main ───────────────────────────────────────────────────────────────
+
+// Numpad 1-6 select which +XL dial is controlled (default 6 = sub-mode);
+// numpad +/- simulate one tick of that dial while an organ is loaded.
+// Keys are not swallowed; autorepeat is ignored (one step per press).
+static std::atomic<int> g_numpadDial{ 5 };
+
+static void SimulateDialEvent(int ticks)
+{
+    {
+        std::lock_guard<std::mutex> sl(g_stateMutex);
+        if (g_loadedOrganIndex <= 0) return;
+    }
+    int dial = g_numpadDial.load();
+    std::string context;
+    {
+        std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+        for (const auto& kv : g_hwDisplayIndexByContext)
+            if (kv.second == dial) { context = kv.first; break; }
+    }
+    if (context.empty()) { Log("[SD] numpad: dial %d not visible", dial + 1); return; }
+    if (ticks == 0)
+    {
+        Log("[SD] numpad Enter -> dial %d press", dial + 1);
+        HandleSdEvent("{\"event\":\"dialDown\",\"action\":\"com.ahlbornbridge.hwdisplay\",\"context\":\"" + context +
+                      "\",\"payload\":{}}");
+        return;
+    }
+    Log("[SD] numpad %c -> dial %d", ticks > 0 ? '+' : '-', dial + 1);
+    HandleSdEvent("{\"event\":\"dialRotate\",\"action\":\"com.ahlbornbridge.hwdisplay\",\"context\":\"" + context +
+                  "\",\"payload\":{\"ticks\":" + std::to_string(ticks) + "}}");
+}
+
+static LRESULT CALLBACK NumpadHookProc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode == HC_ACTION)
+    {
+        static bool s_addDown = false, s_subDown = false, s_enterDown = false;
+        auto* kb = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
+        bool down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+        bool up = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+        if (down && kb->vkCode >= VK_NUMPAD1 && kb->vkCode <= VK_NUMPAD6)
+        {
+            g_numpadDial = static_cast<int>(kb->vkCode - VK_NUMPAD1);
+            Log("[SD] numpad: dial %d selected", g_numpadDial.load() + 1);
+        }
+        if (kb->vkCode == VK_RETURN && (kb->flags & LLKHF_EXTENDED))
+        {
+            if (down && !s_enterDown)
+            {
+                s_enterDown = true;
+                std::thread([]() { SimulateDialEvent(0); }).detach();
+            }
+            else if (up)
+                s_enterDown = false;
+        }
+        bool* state = kb->vkCode == VK_ADD ? &s_addDown : (kb->vkCode == VK_SUBTRACT ? &s_subDown : nullptr);
+        if (state)
+        {
+            if (down && !*state)
+            {
+                *state = true;
+                int ticks = kb->vkCode == VK_ADD ? 1 : -1;
+                std::thread([ticks]() { SimulateDialEvent(ticks); }).detach();
+            }
+            else if (up)
+                *state = false;
+        }
+    }
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+static void NumpadHookThread()
+{
+    HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, NumpadHookProc, GetModuleHandleW(nullptr), 0);
+    if (!hook) { Log("[Main] Numpad hook failed (%lu)", GetLastError()); return; }
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {}
+    UnhookWindowsHookEx(hook);
+}
 
 int main(int argc, char* argv[])
 {
@@ -3512,6 +4744,8 @@ int main(int argc, char* argv[])
 
     // Start HTTP listener for direct PI → Plugin communication
     std::thread httpThread(HttpListenerThread);
+
+    std::thread(NumpadHookThread).detach();
 
     // WebSocket receive loop (main thread)
     char wsBuffer[65536];
