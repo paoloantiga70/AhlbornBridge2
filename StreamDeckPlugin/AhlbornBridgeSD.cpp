@@ -149,9 +149,15 @@ static bool g_midiConsoleIn = false;
 static int g_midiHwFeedback = 0;   // 0 closed, 1 open/idle, 2 active
 static bool g_midiVirtualB = false;
 static int g_midiDisplayPort = 0;  // 0 closed, 1 open/idle, 2 active
+static int g_midiBridgePort = 0;   // 0 closed, 1 open/idle, 2 active
+static std::atomic<bool> g_consoleBooting{ false };  // mirrors the bridge tray-icon flashing
+static std::atomic<int> g_hwWindowMode{ 0 };         // 0 none, 1 hidden, 2 visible
 static bool g_biduleRunning = false;
 // Tracks the previous console-connected state to detect the power-on edge.
 static bool g_prevConsoleConnected = false;
+// Set when the bridge pipe (re)connects; the first state message then switches
+// the Stream Deck to the AhlbornBridge (or OrganLoaded) profile.
+static std::atomic<bool> g_switchProfileOnFirstState{ false };
 // Audio level clipping of the loaded organ: 0 green, 1 orange, 2 red (clipping).
 static std::atomic<int> g_audioClipping{ 0 };
 // Last audio level (0..1) for the DSP_FRONT master meter, mapped from dB.
@@ -278,6 +284,34 @@ static HwAudioValues g_hwAudio;
 // Set when a new master-volume SysEx arrived; the dial resyncs its CC from it.
 static bool g_hwMasterSysexPending = true;
 static std::map<std::string, int> g_hwDisplayIndexByContext;  // context -> 0..5
+// Front amplitude (Bidule /GAIN_FRONT/Amplitude): linear gain 0..2, dB = 20*log10(x).
+static float g_frontAmp = 1.0f;
+static constexpr float kFrontAmpMax = 3.16228f;  // +10 dB
+// Front gain (Bidule /GAIN_FRONT/Gain): 0..1 linear = -30..+30 dB (0.5 = 0 dB).
+static constexpr float kFrontGainMinDb = -30.0f;
+static constexpr float kFrontGainMaxDb = 30.0f;
+static inline float FrontGainDbToValue(float db) { return (db - kFrontGainMinDb) / (kFrontGainMaxDb - kFrontGainMinDb); }
+static inline float FrontGainValueToDb(float v) { return kFrontGainMinDb + v * (kFrontGainMaxDb - kFrontGainMinDb); }
+// /GAIN_xxx/Mode: 0 = processing, 1 = mute. Toggled by holding dials 2..4.
+// Index 0 = FRONT (display 2), 1 = SIDE (display 3), 2 = REAR (display 4).
+static const char* const kGainTargets[3] = { "GAIN_FRONT", "GAIN_SIDE", "GAIN_REAR" };
+static const char* const kGainTitles[3] = { "FRONT", "SIDE", "REAR" };
+static const char* const kGainColors[3] = { "#21b07a", "#8a7cf0", "#e5603a" };
+static bool g_gainMuted[3] = { false, false, false };
+static ULONGLONG g_gainDialDownTick[3] = { 0, 0, 0 };
+static constexpr ULONGLONG kDialHoldMs = 500;
+static std::atomic<unsigned> g_gainPressGen[3];
+static std::atomic<bool> g_gainHoldFired[3];
+static bool g_gainDbKnown[3] = { false, false, false };
+static float g_gainDb[3] = { 0.0f, 0.0f, 0.0f };
+static int GainIndexFromTarget(const std::string& t)
+{
+    for (int i = 0; i < 3; ++i) if (t == kGainTargets[i]) return i;
+    return -1;
+}
+// Last time the dial/press sent /GAIN_FRONT/Amplitude; feedback arriving
+// shortly after is our own linear value echoed back, not dB, so ignore it.
+static ULONGLONG g_frontAmpLastSendTick = 0;
 // stays visible even after clipping clears, so the user notices it after
 // playing. Cleared when the user presses the organ key.
 static std::mutex g_clipLatchMutex;
@@ -350,6 +384,44 @@ struct KeyHoldInfo
 };
 static std::mutex g_keyDownMutex;
 static std::map<std::string, KeyHoldInfo> g_keyDownTickByContext;
+
+// Hold time required on an organ key to load/unload the organ.
+constexpr ULONGLONG kOrganHoldMs = 1000;
+
+// Organ whose unload was just requested by a hold. Its key shows "UNLOADING"
+// until the bridge reports it unloaded (or the timeout expires).
+constexpr ULONGLONG kUnloadPendingTimeoutMs = 15000;
+static std::atomic<int> g_unloadPendingIndex{ 0 };
+static std::atomic<ULONGLONG> g_unloadPendingTick{ 0 };
+
+// Returns the hold progress (0..100, in 5% steps) of the given organ while one
+// of its keys is held down and has not fired yet, or -1 when it is not being
+// held. Keyed by organ (not by key) so the same organ's key on every connected
+// device mirrors the feedback.
+static int GetOrganHoldProgress(int organIndex)
+{
+    if (organIndex <= 0)
+        return -1;
+    std::lock_guard<std::mutex> kl(g_keyDownMutex);
+    int best = -1;
+    for (const auto& [ctx, hold] : g_keyDownTickByContext)
+    {
+        if (hold.organIndex != organIndex || hold.longTriggered)
+            continue;
+        ULONGLONG held = GetTickCount64() - hold.downTick;
+        int pct = static_cast<int>((held * 100ULL) / kOrganHoldMs);
+        if (pct > 100) pct = 100;
+        pct = (pct / 5) * 5;
+        if (pct > best) best = pct;
+    }
+    return best;
+}
+
+static bool IsUnloadPending(int organIndex)
+{
+    return organIndex > 0 && g_unloadPendingIndex.load() == organIndex &&
+           (GetTickCount64() - g_unloadPendingTick.load()) < kUnloadPendingTimeoutMs;
+}
 
 // ─── Simple JSON helpers ────────────────────────────────────────────────
 
@@ -978,7 +1050,8 @@ static std::string BuildLevelMeterSvg(float level, float dB, const std::string& 
 // Build an SVG image for a button with improved visual states and title layout
 static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vstLink, bool consoleConnected, bool hauptwerkRunning,
                                   bool loadingActive = false, int loadingProgress = 0, bool requestActive = false, bool requestBlinkOn = true,
-                                  bool altiverbUiOpen = false, int audioClipping = 0, bool clipBlinkOn = false, bool clipLatched = false)
+                                  bool altiverbUiOpen = false, int audioClipping = 0, bool clipBlinkOn = false, bool clipLatched = false,
+                                  int holdProgress = -1, bool unloadPending = false)
 {
     const bool isEmpty = (title == "Empty");
     const bool isOffline = (title == "Disconnected.");
@@ -991,20 +1064,48 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
     const bool isConnectedIdle = isReady && !hauptwerkRunning;
 
     const std::string& bgImage = loaded ? g_bgImageOn : g_bgImageOff;
-    std::string frameColor = isRequest ? (requestBlinkOn ? "#ff4d4f" : "#ff9b9c") : isLoading ? "#ffd33d" : isAltiverbActive ? "#00e5ff" : isVstLinkLoaded ? "#a371f7" : loaded ? "#39d353" : isOffline ? "#ff4d4f" : isEmpty ? "#7d8590" : isConnectedIdle && consoleConnected ? "#ff7b72" : isConnectedIdle ? "#9aa4b2" : isReadyYellow ? "#ffd33d" : "#58a6ff";
-    std::string outerBorderColor = isRequest ? (requestBlinkOn ? "#ff4d4f" : "#7d8590") : isLoading && consoleConnected ? "#ff4d4f" : isLoading ? "#ffd33d" : isAltiverbActive ? "#00e5ff" : loaded ? "#39d353" : isOffline ? "#ff4d4f" : isEmpty ? "#7d8590" : isConnectedIdle && consoleConnected ? "#ff4d4f" : isConnectedIdle ? "#7d8590" : isReadyYellow && consoleConnected ? "#ff4d4f" : isReadyYellow ? "#ffd33d" : "#58a6ff";
+    std::string frameColor = isRequest ? (requestBlinkOn ? "#ffd33d" : "#9a8530") : isLoading ? "#ffd33d" : isAltiverbActive ? "#00e5ff" : isVstLinkLoaded ? "#a371f7" : loaded ? "#39d353" : isOffline ? "#ff4d4f" : isEmpty ? "#7d8590" : isConnectedIdle && consoleConnected ? "#ff7b72" : isConnectedIdle ? "#9aa4b2" : isReadyYellow ? "#ffd33d" : "#58a6ff";
+    std::string outerBorderColor = isRequest ? (requestBlinkOn ? (consoleConnected ? "#ff4d4f" : "#ffd33d") : "#7d8590") : isLoading && consoleConnected ? "#ff4d4f" : isLoading ? "#ffd33d" : isAltiverbActive ? "#00e5ff" : loaded ? "#39d353" : isOffline ? "#ff4d4f" : isEmpty ? "#7d8590" : isConnectedIdle && consoleConnected ? "#ff4d4f" : isConnectedIdle ? "#7d8590" : isReadyYellow && consoleConnected ? "#ff4d4f" : isReadyYellow ? "#ffd33d" : "#58a6ff";
     std::string badgeBorderColor = ((loaded || isConnectedIdle) && consoleConnected) ? "#ff4d4f" : outerBorderColor;
     std::string badgeText = isRequest ? "REQUEST" : isLoading ? "LOADING" : isAltiverbActive ? "ALTIVERB" : isVstLinkLoaded ? "VST LINK" : loaded ? "LOADED" : isOffline ? "OFFLINE" : isEmpty ? "EMPTY" : "READY";
-    std::string badgeFill = isRequest ? (requestBlinkOn ? "#4f1012" : "#30363d") : isLoading ? "#4a3b0a" : isAltiverbActive ? "#003b46" : isVstLinkLoaded ? "#2f1a47" : loaded ? "#123c1f" : isOffline ? "#4f1012" : isEmpty ? "#30363d" : isConnectedIdle ? "#2d333b" : isReadyYellow ? "#4a3b0a" : "#0d2d4f";
+    std::string badgeFill = isRequest ? (requestBlinkOn ? "#4a3b0a" : "#30363d") : isLoading ? "#4a3b0a" : isAltiverbActive ? "#003b46" : isVstLinkLoaded ? "#2f1a47" : loaded ? "#123c1f" : isOffline ? "#4f1012" : isEmpty ? "#30363d" : isConnectedIdle ? "#2d333b" : isReadyYellow ? "#4a3b0a" : "#0d2d4f";
     std::string titleColor = isAltiverbActive ? "#00e5ff" : isVstLinkLoaded ? "#a371f7" : loaded ? "#39d353" : isOffline ? "#ffd6d6" : isEmpty ? "#e6edf3" : isConnectedIdle ? "#e6edf3" : isReadyYellow || isLoading || isRequest ? "#fff1b8" : "#ffffff";
     std::string shadowColor = loaded ? "#0b1f10" : "#111111";
     if (loadingProgress < 0) loadingProgress = 0;
     if (loadingProgress > 100) loadingProgress = 100;
 
+    // Hold feedback: while an organ key is held down, mark the pressed key and
+    // show how much of the hold time has elapsed before the load/unload fires
+    // (green = load, orange = unload). After an unload fires, keep the key
+    // marked as UNLOADING until the organ is actually gone. Red is reserved for
+    // offline, console-connected borders and audio clipping.
+    const bool isHold = holdProgress >= 0 && !isEmpty && !isOffline && !isLoading && !isRequest;
+    const bool isUnloading = !isHold && unloadPending && loaded;
+    const bool isHoldVisual = isHold || isUnloading;
+    const std::string holdAccent = loaded ? "#ff9b1f" : "#39d353";
+    if (isHoldVisual)
+    {
+        frameColor = holdAccent;
+        outerBorderColor = isHold ? "#ffffff" : holdAccent;
+        badgeBorderColor = holdAccent;
+        badgeText = isUnloading ? "UNLOADING" : loaded ? "HOLD: UNLOAD" : "HOLD: LOAD";
+        badgeFill = "#0f1115";
+        titleColor = "#ffffff";
+        shadowColor = "#000000";
+    }
+    else if (isLoading)
+    {
+        titleColor = "#ffffff";
+        shadowColor = "#000000";
+    }
+    // Hold and loading share the same visual: the key fills from the bottom.
+    const bool isFillVisual = isHoldVisual || isLoading;
+    const bool hasPhoto = !bgImage.empty() && !isOffline && !isEmpty && !isConnectedIdle;
+
     std::string svg = "<svg width='144' height='144' xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'>";
     svg += "<rect width='144' height='144' rx='14' fill='#0f1115'/>";
 
-    if (!bgImage.empty() && !isOffline && !isEmpty && !isConnectedIdle)
+    if (hasPhoto)
     {
         svg += "<image width='144' height='144' preserveAspectRatio='xMidYMid slice' href='data:image/png;base64," + bgImage + "' xlink:href='data:image/png;base64," + bgImage + "' opacity='0.96'/>";
         svg += "<rect width='144' height='144' rx='14' fill='#000000' fill-opacity='0.18'/>";
@@ -1015,17 +1116,28 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
         svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='" + bg + "'/>";
     }
 
-    svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='none' stroke='" + outerBorderColor + "' stroke-width='3'/>";
+    if (isFillVisual)
+    {
+        // Darken the key, then fill it from the bottom with the hold or the
+        // organ loading progress.
+        int pct = isLoading ? loadingProgress : isUnloading ? 100 : (holdProgress > 100 ? 100 : holdProgress);
+        int fillHeight = (130 * pct) / 100;
+        const std::string fillColor = isLoading ? "#ffd33d" : holdAccent;
+        svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='#000000' fill-opacity='0.5'/>";
+        if (fillHeight > 0)
+            svg += "<rect x='7' y='" + std::to_string(137 - fillHeight) + "' width='130' height='" + std::to_string(fillHeight) +
+                   "' fill='" + fillColor + "' fill-opacity='" + (isLoading ? "0.45" : "0.55") + "'/>";
+    }
+
+    svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='none' stroke='" + outerBorderColor + "' stroke-width='" + (isHoldVisual ? "6" : "3") + "'/>";
     svg += "<rect x='14' y='12' width='116' height='24' rx='8' fill='" + badgeFill + "' stroke='" + badgeBorderColor + "' stroke-width='1.5'/>";
-    svg += "<text x='72' y='29' font-family='Arial' font-size='12' fill='" + frameColor + "' text-anchor='middle' font-weight='bold' letter-spacing='1'>" + badgeText + "</text>";
+    svg += "<text x='72' y='29' font-family='Arial' font-size='12' fill='" + frameColor + "' text-anchor='middle' font-weight='bold' letter-spacing='" + (isHold ? "0" : "1") + "'>" + badgeText + "</text>";
     if (isLoading)
     {
-        int progressWidth = static_cast<int>((104.0 * loadingProgress) / 100.0);
-        if (loadingProgress > 0 && progressWidth < 8)
-            progressWidth = 8;
-        svg += "<rect x='20' y='30' width='104' height='5' rx='2' fill='#1f2328' stroke='#c9d1d9' stroke-width='1'/>";
-        if (progressWidth > 0)
-            svg += "<rect x='20' y='30' width='" + std::to_string(progressWidth) + "' height='5' rx='2' fill='#ffd33d'/>";
+        // Large loading percentage in the bottom-left corner.
+        std::string pctText = std::to_string(loadingProgress) + "%";
+        svg += "<text x='15' y='135' font-family='Arial' font-size='20' fill='#000000' font-weight='bold'>" + pctText + "</text>";
+        svg += "<text x='14' y='134' font-family='Arial' font-size='20' fill='#ffffff' font-weight='bold'>" + pctText + "</text>";
     }
 
     std::string titleForRender = isOffline ? "" : title;
@@ -1037,6 +1149,12 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
         int totalHeight = (int)lines.size() * lineHeight;
         int startY = 78 - (totalHeight / 2) + fontSize;
 
+        // Dark band behind the name so it stays readable on the photo. The
+        // fill visual already darkens the whole key, so it is skipped there.
+        if (hasPhoto && !isFillVisual && !lines.empty())
+            svg += "<rect x='10' y='" + std::to_string(startY - fontSize - 2) + "' width='124' height='" + std::to_string(totalHeight + 6) +
+                   "' rx='8' fill='#000000' fill-opacity='0.5'/>";
+
         for (int i = 0; i < (int)lines.size(); ++i)
         {
             int y = startY + i * lineHeight;
@@ -1045,35 +1163,12 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
         }
     }
 
-    std::string consoleDotFill = "#7d8590";
-    std::string consoleDotStroke = "#e6edf3";
-    std::string consoleDotStrokeWidth = "1.5";
-    if (isOffline)
-    {
-        consoleDotFill = "#ff4d4f";
-        consoleDotStroke = "#ffd6d6";
-        consoleDotStrokeWidth = "2.5";
-    }
-    else if (isConnectedIdle && consoleConnected)
-    {
-        consoleDotFill = "#7d8590";
-        consoleDotStroke = "#ff4d4f";
-        consoleDotStrokeWidth = "2.5";
-    }
-    else if (hauptwerkRunning)
-    {
-        const bool hasLoadedOrgan = loaded;
-        consoleDotFill = hasLoadedOrgan ? "#39d353" : "#ffd33d";
-        consoleDotStroke = consoleConnected ? "#ff4d4f" : "#dcffe4";
-        consoleDotStrokeWidth = consoleConnected ? "2.5" : "1.5";
-    }
-    svg += "<circle cx='120' cy='120' r='10' fill='" + consoleDotFill + "' stroke='" + consoleDotStroke + "' stroke-width='" + consoleDotStrokeWidth + "'/>";
-
-    // Audio clipping indicator: when the loaded organ reports a red clip level
-    // (AudioLevelClipping == 2), blink the status dot red to warn the user that
-    // the organ volume is set too high (audio distortion). Orange (1) shows a
-    // steady warning tint. A latched clip (clipLatched) keeps a persistent red
-    // marker visible after clipping clears, until the user acknowledges it.
+    // Audio clipping indicator (bottom-right corner, shown only on a clip):
+    // when the loaded organ reports a red clip level (AudioLevelClipping == 2),
+    // blink a red marker to warn the user that the organ volume is set too high
+    // (audio distortion). Orange (1) shows a steady warning tint. A latched
+    // clip (clipLatched) keeps a persistent red marker visible after clipping
+    // clears, until the user acknowledges it.
     if (loaded && audioClipping >= 2)
     {
         // Red clipping: blink between bright red and dark to draw attention.
@@ -1268,7 +1363,10 @@ static std::string GetChurchThumbnailBase64(const std::string& fileName)
 // Builds a 144x144 SVG that shows the church thumbnail (embedded PNG) with a
 // small readable caption in a translucent band at the bottom. The caption text
 // is wrapped to fit the key width using an approximate character budget.
-static std::string BuildIrButtonSvg(const std::string& pngBase64, const std::string& caption, bool highlighted = false)
+// highlighted: active church (thick border + solid caption band).
+// dimmed: another church is active, so this thumbnail is darkened to make the
+// active key stand out at a glance.
+static std::string BuildIrButtonSvg(const std::string& pngBase64, const std::string& caption, bool highlighted = false, bool dimmed = false)
 {
     const int CANVAS = 144;
     const int fontSize = 15;
@@ -1300,22 +1398,34 @@ static std::string BuildIrButtonSvg(const std::string& pngBase64, const std::str
 
     std::string svg = "<svg width='144' height='144' xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'>";
     svg += "<image x='0' y='0' width='144' height='144' preserveAspectRatio='xMidYMid slice' xlink:href='data:image/png;base64," + pngBase64 + "'/>";
+    if (highlighted)
+    {
+        // Thick colored border with a dark inner edge so it stays visible on
+        // both bright and dark thumbnails. Drawn before the caption band so
+        // the solid band merges with the frame and the text is never covered.
+        svg += "<rect x='5' y='5' width='134' height='134' fill='none' "
+               "stroke='#00e0ff' stroke-width='10' rx='8' ry='8'/>";
+        svg += "<rect x='11' y='11' width='122' height='122' fill='none' "
+               "stroke='#000000' stroke-width='2' rx='5' ry='5'/>";
+    }
+    else if (dimmed)
+    {
+        svg += "<rect x='0' y='0' width='144' height='144' fill='#000000' fill-opacity='0.5'/>";
+    }
     if (!lines.empty())
     {
-        svg += "<rect x='0' y='" + std::to_string(bandTop) + "' width='144' height='" + std::to_string(bandHeight) + "' fill='#000000' fill-opacity='0.6'/>";
+        const char* bandFill = highlighted ? "#00e0ff" : "#000000";
+        const char* bandOpacity = highlighted ? "1" : "0.6";
+        const char* textFill = highlighted ? "#000000" : (dimmed ? "#a8a8a8" : "#ffffff");
+        svg += "<rect x='0' y='" + std::to_string(bandTop) + "' width='144' height='" + std::to_string(bandHeight) +
+               "' fill='" + bandFill + "' fill-opacity='" + bandOpacity + "'/>";
         int y = bandTop + lineHeight;
         for (size_t i = 0; i < lines.size(); ++i)
         {
             svg += "<text x='72' y='" + std::to_string(y) + "' font-family='Arial' font-size='" + std::to_string(fontSize) +
-                   "' fill='#ffffff' text-anchor='middle' font-weight='bold'>" + XmlEscape(lines[i]) + "</text>";
+                   "' fill='" + textFill + "' text-anchor='middle' font-weight='bold'>" + XmlEscape(lines[i]) + "</text>";
             y += lineHeight;
         }
-    }
-    if (highlighted)
-    {
-        // Draw a thick colored border to mark the active church selection.
-        svg += "<rect x='3' y='3' width='138' height='138' fill='none' "
-               "stroke='#00e0ff' stroke-width='6' rx='8' ry='8'/>";
     }
     svg += "</svg>";
     return svg;
@@ -1623,6 +1733,37 @@ static std::string BuildHwMasterDbSvg(int dbTenths)
 }
 
 // side: 0 = front (top speakers lit), 1 = side (left/right lit), 2 = rear (bottom lit).
+static std::string BuildHwAmplitudeSvg(const std::string& title, const std::string& color, bool known, float db, bool muted)
+{
+    std::string s = HwSvgOpen();
+    s += "<text x='12' y='20' font-family='Arial' font-size='13' font-weight='bold' fill='" + color + "' letter-spacing='1.5'>" + title + "</text>";
+    s += "<text x='12' y='33' font-family='Arial' font-size='11' fill='#c9ced6'>GAIN</text>";
+    s += "<text x='190' y='20' font-family='Arial' font-size='11' fill='#8a8f98' text-anchor='end'>VST ENGINE</text>";
+    char vbuf[24];
+    if (!known)
+        snprintf(vbuf, sizeof(vbuf), "---");
+    else
+    {
+        if (fabsf(db) < 0.05f) db = 0.0f;
+        snprintf(vbuf, sizeof(vbuf), db > 0.0f ? "+%.1f" : "%.1f", db);
+    }
+    if (muted)
+    {
+        // Mute: big red MUTE
+        s += "<text x='100' y='56' font-family='Arial' font-size='28' font-weight='bold' fill='#d9342b' text-anchor='middle' letter-spacing='2'>MUTE</text>";
+        s += "<text x='100' y='70' font-family='Arial' font-size='11' fill='#6a6f78' text-anchor='middle'>" + std::string(vbuf) + " dB</text>";
+    }
+    else
+    {
+        s += "<text x='140' y='62' font-family='Arial' font-size='28' font-weight='bold' fill='#ffffff' text-anchor='end'>" + std::string(vbuf) + "</text>";
+        s += "<text x='148' y='62' font-family='Arial' font-size='14' fill='#c9ced6'>dB</text>";
+    }
+    // Bar spans -30..+30 dB; 0 dB tick in the middle.
+    s += HwBar(12, 76, 176, 7, known ? FrontGainDbToValue(db) : 0.0f, muted ? std::string("#5a5f66") : color, 4);
+    return s + "</svg>";
+}
+
+// side: 0 = front (top speakers lit), 1 = side (left/right lit), 2 = rear (bottom lit).
 static std::string BuildHwSpeakerSvg(const std::string& title, const std::string& color, int side, int pct)
 {
     std::string s = HwSvgOpen();
@@ -1685,32 +1826,48 @@ static std::string CurrentSubName()
 static std::string BuildHwOrganModeSvg(const std::string& organName, int mode)
 {
     std::string s = HwSvgOpen();
-    s += "<rect x='14' y='14' width='30' height='70' fill='#3a3c40'/>";
-    s += "<rect x='156' y='14' width='30' height='70' fill='#3a3c40'/>";
-    s += "<rect x='44' y='4' width='112' height='92' fill='#000000' stroke='#3a3c40' stroke-width='1'/>";
-    s += "<rect x='50' y='10' width='100' height='54' fill='#3a3c40'/>";
+    s += "<rect x='4' y='4' width='192' height='40' rx='4' fill='#3a3c40'/>";
     // Organ name, wrapped on up to two lines.
     std::string name = organName.empty() ? std::string("---") : organName;
     std::string l1 = name, l2;
-    if (name.size() > 14)
+    if (name.size() > 24)
     {
-        size_t cut = name.rfind(' ', 14);
-        if (cut == std::string::npos || cut == 0) cut = 14;
+        size_t cut = name.rfind(' ', 24);
+        if (cut == std::string::npos || cut == 0) cut = 24;
         l1 = name.substr(0, cut);
         l2 = name.substr(cut + (name[cut] == ' ' ? 1 : 0));
-        if (l2.size() > 15) l2 = l2.substr(0, 14) + "...";
+        if (l2.size() > 25) l2 = l2.substr(0, 24) + "...";
     }
     if (l2.empty())
-        s += "<text x='100' y='42' font-family='Arial' font-size='13' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
+        s += "<text x='100' y='29' font-family='Arial' font-size='13' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
     else
     {
-        s += "<text x='100' y='33' font-family='Arial' font-size='13' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
-        s += "<text x='100' y='51' font-family='Arial' font-size='13' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l2) + "</text>";
+        s += "<text x='100' y='21' font-family='Arial' font-size='12' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
+        s += "<text x='100' y='37' font-family='Arial' font-size='12' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l2) + "</text>";
     }
     (void)mode;
     std::string modeText = g_hwMain.load() == MAIN_HAUPTWERK ? CurrentSubName()
                                                              : MainModeName(g_hwMain.load()) + " - " + CurrentSubName();
-    s += "<text x='100' y='86' font-family='Arial' font-size='15' fill='#f5c518' text-anchor='middle'>" + modeText + "</text>";
+    s += "<text x='100' y='63' font-family='Arial' font-size='15' font-weight='bold' fill='#f5c518' text-anchor='middle'>" + modeText + "</text>";
+
+    // MIDI activity LEDs: red = closed, yellow = open/idle, green = active.
+    int st[3];
+    {
+        std::lock_guard<std::mutex> sl(g_stateMutex);
+        st[0] = g_midiBridgePort; st[1] = g_midiHwFeedback; st[2] = g_midiDisplayPort;
+    }
+    static const char* labels[3] = { "BRIDGE IN", "HW OUT", "DISPLAY" };
+    for (int i = 0; i < 3; ++i)
+    {
+        int cx = 34 + i * 66;
+        const char* col = st[i] == 2 ? "#21b07a" : (st[i] == 1 ? "#f5c518" : "#e5383b");
+        char buf[384];
+        snprintf(buf, sizeof(buf),
+            "<circle cx='%d' cy='79' r='5' fill='%s'/>"
+            "<text x='%d' y='96' font-family='Arial' font-size='9' fill='#c9ced6' text-anchor='middle'>%s</text>",
+            cx, col, cx, labels[i]);
+        s += buf;
+    }
     return s + "</svg>";
 }
 
@@ -1823,9 +1980,21 @@ static std::string BuildHwDisplaySvg(int displayIndex)
     {
     case 0: return BuildHwMasterVolumeSvg(v.masterVolume);
     case 1: return BuildHwMasterDbSvg(v.masterDb);
-    case 2: return BuildHwSpeakerSvg("FRONT", "#21b07a", 0, v.front);
-    case 3: return BuildHwSpeakerSvg("SIDE", "#8a7cf0", 1, v.side);
-    case 4: return BuildHwSpeakerSvg("REAR", "#e5603a", 2, v.rear);
+    case 2:
+    case 3:
+    case 4:
+    {
+        int gi = displayIndex - 2;
+        bool known, muted;
+        float db;
+        {
+            std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+            known = g_gainDbKnown[gi];
+            db = g_gainDb[gi];
+            muted = g_gainMuted[gi];
+        }
+        return BuildHwAmplitudeSvg(kGainTitles[gi], kGainColors[gi], known, db, muted);
+    }
     default: return BuildHwPendingSvg(mode);
     }
 }
@@ -1865,7 +2034,24 @@ static std::string BuildStatusPanelSvg(int segment)
 
     const char* summary;
     const char* summaryColor;
+    bool booting = pipe && g_consoleBooting.load();
+    bool blinkOn = ((GetTickCount64() / 500) % 2) == 0;
+    if (booting)
+    {
+        // Same rhythm as the bridge tray icon while the console boots.
+        cells[1] = { "CONSOLE", "BOOTING...", blinkOn ? yellow : "#3a3f46" };
+        cells[2] = { "HAUPTWERK", "STARTING...", blinkOn ? yellow : "#3a3f46" };
+    }
+    // Hauptwerk window mode badge next to the HAUPTWERK label.
+    const char* hwWinText = nullptr;
+    if (pipe && hw && !booting)
+    {
+        int wm = g_hwWindowMode.load();
+        if (wm == 1) hwWinText = "HIDDEN";
+        else if (wm == 2) hwWinText = "VISIBLE";
+    }
     if (!pipe)                 { summary = "AhlbornBridge not connected"; summaryColor = red; }
+    else if (booting)          { summary = "Console booting, starting Hauptwerk..."; summaryColor = yellow; }
     else if (!console && !hw)  { summary = "Switch on the console to start"; summaryColor = gray; }
     else if (console && !hw)   { summary = "Starting Hauptwerk..."; summaryColor = gray; }
     else if (hw && loaded <= 0){ summary = "Select an organ"; summaryColor = yellow; }
@@ -1933,6 +2119,14 @@ static std::string BuildStatusPanelSvg(int segment)
             x0 + 82, cells[i].label,
             x0 + 82, cells[i].color, cells[i].value);
         body += buf;
+        if (i == 2 && hwWinText)
+        {
+            snprintf(buf, sizeof(buf),
+                "<rect x='%d' y='6' width='66' height='16' rx='3' fill='none' stroke='#8a929c' stroke-width='1'/>"
+                "<text x='%d' y='18' font-family='Arial' font-size='10' font-weight='bold' fill='#c9ced6' text-anchor='middle'>%s</text>",
+                x0 + 310, x0 + 343, hwWinText);
+            body += buf;
+        }
     }
     if (loadingIdx <= 0)
     {
@@ -1940,7 +2134,7 @@ static std::string BuildStatusPanelSvg(int segment)
         struct Dot { const char* label; int st; };  // 0 red, 1 yellow, 2 green
         Dot dots[5] = {
             { "CONSOLE IN", mIn ? 2 : 0 }, { "VIRTUAL PORT B", mVirtB ? 2 : 0 }, { "HW FEEDBACK", mHwFb },
-            { "DISPLAY PORT", mDisp }, { "BIDULE", bidule ? 2 : 0 },
+            { "DISPLAY PORT", mDisp }, { "VST ENGINE", bidule ? 2 : 0 },
         };
         snprintf(buf, sizeof(buf), "<rect x='20' y='46' width='1160' height='24' rx='5' fill='#161a20'/>");
         body += buf;
@@ -2133,11 +2327,14 @@ static void UpdateAllButtons()
         bool requestBlinkOn = ((GetTickCount64() / 350ULL) % 2ULL) == 0ULL;
         bool biduleBlinkPhase = ((GetTickCount64() / 350ULL) % 2ULL) == 0ULL;
         bool forceRequestVisual = (!isSwitchAction && !isActiveSensingAction) && (st == 1) && loadedUsesVstLink && g_biduleSplashActive && biduleBlinkPhase;
+        bool isOrganAction = !isSwitchAction && !isActiveSensingAction;
+        int holdProgress = isOrganAction ? GetOrganHoldProgress(effectiveOrganIndex) : -1;
+        bool unloadPending = isOrganAction && (st == 1) && IsUnloadPending(effectiveOrganIndex);
         std::string svg = isActiveSensingAction
             ? BuildConsolePowerButtonSvg(title, st == 1)
             : (isSwitchAction
                 ? BuildSwitchButtonSvg(title, st == 1, switchChannel)
-                : BuildButtonSvg(title, st == 1, st == 1 && loadedUsesVstLink, consoleConnected, hauptwerkRunning, isLoading, loadingProgress, isRequest || forceRequestVisual, requestBlinkOn, (st == 1 && loadedUsesVstLink && altiverbUiOpen), g_audioClipping.load(), requestBlinkOn, IsClipLatched(effectiveOrganIndex)));
+                : BuildButtonSvg(title, st == 1, st == 1 && loadedUsesVstLink, consoleConnected, hauptwerkRunning, isLoading, loadingProgress, isRequest || forceRequestVisual, requestBlinkOn, (st == 1 && loadedUsesVstLink && altiverbUiOpen), g_audioClipping.load(), requestBlinkOn, IsClipLatched(effectiveOrganIndex), holdProgress, unloadPending));
         if (svg != info.lastSvg)
         {
             SdSetImage(ctx, svg, 0);
@@ -2261,11 +2458,14 @@ static void UpdateButtonForContext(const std::string& context, int organIndex)
     bool biduleBlinkPhase = ((GetTickCount64() / 350ULL) % 2ULL) == 0ULL;
     bool forceRequestVisual = !isSwitchAction && !isActiveSensingAction && isLoaded && loadedUsesVstLink && g_biduleSplashActive && biduleBlinkPhase;
     bool requestBlinkState = forceRequestVisual ? biduleBlinkPhase : requestBlinkOn;
+    bool isOrganAction = !isSwitchAction && !isActiveSensingAction;
+    int holdProgress = isOrganAction ? GetOrganHoldProgress(organIndex) : -1;
+    bool unloadPending = isOrganAction && isLoaded && IsUnloadPending(organIndex);
     std::string svg = isActiveSensingAction
         ? BuildConsolePowerButtonSvg(title, isLoaded)
         : (isSwitchAction
             ? BuildSwitchButtonSvg(title, isLoaded, switchChannel)
-            : BuildButtonSvg(title, isLoaded, isLoaded && loadedUsesVstLink, consoleConnected, hauptwerkRunning, isLoading, loadingProgress, isRequest || forceRequestVisual, requestBlinkState, (isLoaded && loadedUsesVstLink && altiverbUiOpen), g_audioClipping.load(), requestBlinkState, IsClipLatched(organIndex)));
+            : BuildButtonSvg(title, isLoaded, isLoaded && loadedUsesVstLink, consoleConnected, hauptwerkRunning, isLoading, loadingProgress, isRequest || forceRequestVisual, requestBlinkState, (isLoaded && loadedUsesVstLink && altiverbUiOpen), g_audioClipping.load(), requestBlinkState, IsClipLatched(organIndex), holdProgress, unloadPending));
     int newState = isLoaded ? 1 : 0;
     {
         std::lock_guard<std::mutex> lk(g_buttonsMutex);
@@ -2293,6 +2493,33 @@ static void UpdateButtonForContext(const std::string& context, int organIndex)
     SdSetTitle(context, "", 0);
     SdSetTitle(context, "", 1);
     SdSetState(context, newState);
+}
+
+// Redraws every visible key, on all connected devices, that represents the
+// given organ (including "current organ" keys while that organ is loaded).
+static void UpdateOrganButtons(int organIndex)
+{
+    if (organIndex <= 0)
+        return;
+    int loaded = 0;
+    {
+        std::lock_guard<std::mutex> sl(g_stateMutex);
+        loaded = g_loadedOrganIndex;
+    }
+    std::vector<std::string> contexts;
+    {
+        std::lock_guard<std::mutex> lk(g_buttonsMutex);
+        for (const auto& [ctx, info] : g_visibleButtons)
+        {
+            if (info.action == "com.ahlbornbridge.ir" || info.action == "com.ahlbornbridge.levelmeter" ||
+                info.action == "com.ahlbornbridge.switch" || info.action == "com.ahlbornbridge.activesensing")
+                continue;
+            if ((info.currentOrgan ? loaded : info.organIndex) == organIndex)
+                contexts.push_back(ctx);
+        }
+    }
+    for (const auto& ctx : contexts)
+        UpdateButtonForContext(ctx, organIndex);
 }
 
 // ─── Named pipe communication
@@ -2539,7 +2766,7 @@ static void RefreshIrChurchHighlights()
         std::string png = GetChurchThumbnailBase64(info.thumbnail);
         std::string svg;
         if (!png.empty())
-            svg = BuildIrButtonSvg(png, info.organName, highlighted);
+            svg = BuildIrButtonSvg(png, info.organName, highlighted, !current.empty() && !highlighted);
         else
             svg = "<svg width='144' height='144' xmlns='http://www.w3.org/2000/svg'>"
                   "<rect x='0' y='0' width='144' height='144' fill='#000000'/></svg>";
@@ -2584,6 +2811,19 @@ static void HandlePipeMessage(const std::string& msg)
             s_lastChurchPage = -1;
         RefreshIrChurchHighlights();
     }
+    else if (msg.find("\"midiActivity\"") != std::string::npos)
+    {
+        // Real-time MIDI activity LEDs pushed by the bridge on change.
+        {
+            std::lock_guard<std::mutex> sl(g_stateMutex);
+            g_midiBridgePort = JsonExtractInt(msg, "bridge");
+            g_midiHwFeedback = JsonExtractInt(msg, "hwOut");
+            g_midiDisplayPort = JsonExtractInt(msg, "display");
+        }
+        g_consoleBooting = JsonExtractInt(msg, "booting") != 0;
+        g_hwWindowMode = JsonExtractInt(msg, "hwWindow");
+        UpdateAllHwDisplays();
+    }
     else if (msg.find("\"dspValue\"") != std::string::npos)
     {
         // Real-time DSP value from an incoming OSC message (port 5000/5001).
@@ -2605,6 +2845,52 @@ static void HandlePipeMessage(const std::string& msg)
                 Log("[SD] %s Reverb Time = %.4f -> %.1f %%", dsp.c_str(), raw, pct);
                 UpdateAllHwDisplays();
             }
+        }
+        else if (param == "Mode" && GainIndexFromTarget(dsp) >= 0)
+        {
+            int gi = GainIndexFromTarget(dsp);
+            bool muted = JsonExtractFloat(msg, "value", 0.0f) >= 0.5f;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                g_gainMuted[gi] = muted;
+            }
+            Log("[SD] %s Mode = %s", dsp.c_str(), muted ? "MUTE" : "processing");
+            UpdateAllHwDisplays();
+        }
+        else if (param == "Gain" && GainIndexFromTarget(dsp) >= 0)
+        {
+            int gi = GainIndexFromTarget(dsp);
+            // Plugin sends its normalized value 0..1 (on organ load and on change).
+            float v = JsonExtractFloat(msg, "value", 0.5f);
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            float db = roundf(FrontGainValueToDb(v) * 10.0f) / 10.0f;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                g_gainDbKnown[gi] = true;
+                g_gainDb[gi] = db;
+            }
+            Log("[SD] %s Gain = %.6f -> %.1f dB", dsp.c_str(), v, db);
+            UpdateAllHwDisplays();
+        }
+        else if (param == "Amplitude" && dsp == "GAIN_FRONT")
+        {
+            float db = JsonExtractFloat(msg, "value", 0.0f);
+            if (GetTickCount64() - g_frontAmpLastSendTick < 1000)
+            {
+                Log("[SD] GAIN_FRONT Amplitude echo %.4f ignored (dial active)", db);
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                g_gainDbKnown[0] = true;
+                g_gainDb[0] = db;
+                // Keep
+                float a = (db < -120.0f) ? 0.0f : powf(10.0f, db / 20.0f);
+                g_frontAmp = (a > kFrontAmpMax) ? kFrontAmpMax : a;
+            }
+            Log("[SD] GAIN_FRONT Amplitude = %.2f dB", db);
+            UpdateAllHwDisplays();
         }
         else if (param == "MstInLvl")
         {
@@ -2800,11 +3086,11 @@ static void HandlePipeMessage(const std::string& msg)
             std::string bv = JsonExtractString(msg, "appVersion");
             if (!bv.empty()) g_bridgeVersion = bv;
             g_midiConsoleIn = msg.find("\"midiConsoleIn\":true") != std::string::npos;
-            g_midiHwFeedback = JsonExtractInt(msg, "midiHwFeedback");
             g_midiVirtualB = msg.find("\"midiVirtualB\":true") != std::string::npos;
-            g_midiDisplayPort = JsonExtractInt(msg, "midiDisplayPort");
             g_biduleRunning = msg.find("\"biduleRunning\":true") != std::string::npos;
         }
+        if (g_unloadPendingIndex.load() != 0 && g_unloadPendingIndex.load() != loaded)
+            g_unloadPendingIndex = 0;
         if (loaded > 0)
         {
             g_realLoadingIndex = 0;
@@ -2892,6 +3178,15 @@ static void HandlePipeMessage(const std::string& msg)
         }
         g_prevConsoleConnected = consoleConnected;
 
+        // First state after the bridge connection: show the right profile
+        // immediately, even if the console is still off.
+        if (g_switchProfileOnFirstState.exchange(false))
+        {
+            Log("[SD] Bridge connected -> switching to '%s' (loaded=%d)",
+                loaded > 0 ? kOrganLoadedProfile : kBaseProfile, loaded);
+            SdSwitchToProfile(loaded > 0 ? kOrganLoadedProfile : kBaseProfile);
+        }
+
         if (loaded > 0 && previousLoaded != loaded)
             UpdateAllButtons();
         static std::string s_lastStateLog;
@@ -2921,6 +3216,7 @@ static void PipeReaderThread()
             }
 
             // Request initial data
+            g_switchProfileOnFirstState = true;
             Log("[Pipe] Requesting initial organ list, switch list and state");
             PipeSend("{\"type\":\"getOrgans\"}");
             PipeSend("{\"type\":\"getSwitches\"}");
@@ -2965,6 +3261,8 @@ static void PipeReaderThread()
                         s_lastStatusPoll = now;
                         PipeSend("{\"type\":\"getState\"}");
                     }
+                    if (hasStatus && g_consoleBooting.load())
+                        UpdateAllHwDisplays();
                 }
                 // Timeout — loop back to check g_running
             }
@@ -3354,19 +3652,22 @@ static void HandleSdEvent(const std::string& json)
                 info.thumbnail = thumbnail;
                 g_visibleButtons[context] = info;
             }
-            // Determine whether this church is the currently highlighted one.
+            // Determine whether this church is the currently highlighted one;
+            // every other church is dimmed while a highlight is active.
             bool highlighted = false;
+            bool dimmed = false;
             {
                 std::lock_guard<std::mutex> hl(g_highlightedChurchMutex);
                 highlighted = !g_highlightedChurch.empty() &&
                               _stricmp(g_highlightedChurch.c_str(), churchName.c_str()) == 0;
+                dimmed = !g_highlightedChurch.empty() && !highlighted;
             }
             std::string png = GetChurchThumbnailBase64(thumbnail);
             if (!png.empty())
             {
                 // Compose the thumbnail with a small caption band so the church
                 // name stays readable without the oversized native title.
-                std::string svg = BuildIrButtonSvg(png, churchName, highlighted);
+                std::string svg = BuildIrButtonSvg(png, churchName, highlighted, dimmed);
                 SdSetImage(context, svg, 0);
                 Log("[SD] willAppear: IR church '%s' thumbnail '%s' set", churchName.c_str(), thumbnail.c_str());
             }
@@ -3634,12 +3935,66 @@ static void HandleSdEvent(const std::string& json)
             SendDspReverbTime(di, pct);
             UpdateAllHwDisplays();
         }
+        if (displayIndex >= 2 && displayIndex <= 4 && ticks != 0 && HwSubActive(HW_MODE_AUDIO))
+        {
+            // Gain -30..+30 dB: 0.5 dB per tick slow, 2 dB fast.
+            int gi = displayIndex - 2;
+            float db;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                float step = (ticks > 1 || ticks < -1) ? 2.0f : 0.5f;
+                db = (g_gainDbKnown[gi] ? g_gainDb[gi] : 0.0f) + (ticks > 0 ? step : -step);
+                db = roundf(db * 2.0f) / 2.0f;
+                if (db < kFrontGainMinDb) db = kFrontGainMinDb;
+                if (db > kFrontGainMaxDb) db = kFrontGainMaxDb;
+                g_gainDbKnown[gi] = true;
+                g_gainDb[gi] = db;
+            }
+            char vbuf[32];
+            snprintf(vbuf, sizeof(vbuf), "%.7f", FrontGainDbToValue(db));
+            PipeSend(std::string("{\"type\":\"biduleOscFloat\",\"address\":\"/") + kGainTargets[gi] +
+                     "/Gain\",\"value\":" + vbuf + "}");
+            Log("[SD] hwdisplay: %s gain -> %.1f dB (%s)", kGainTitles[gi], db, vbuf);
+            UpdateAllHwDisplays();
+        }
         if (displayIndex == 5 && ticks != 0)
         {
             int main = g_hwMain.load();
             std::atomic<int>& sub = (main == MAIN_HAUPTWERK) ? g_hwMode : g_dspSub[main - 1];
             sub = (sub.load() + (ticks > 0 ? 1 : 2)) % 3;
             Log("[SD] hwdisplay: %s sub-mode -> %s", MainModeName(main).c_str(), CurrentSubName().c_str());
+            UpdateAllHwDisplays();
+        }
+    }
+    else if (event == "dialUp" && action == "com.ahlbornbridge.hwdisplay")
+    {
+        int displayIndex = -1;
+        {
+            std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+            auto it = g_hwDisplayIndexByContext.find(context);
+            if (it != g_hwDisplayIndexByContext.end()) displayIndex = it->second;
+        }
+        if (displayIndex >= 2 && displayIndex <= 4 && HwSubActive(HW_MODE_AUDIO) && g_gainDialDownTick[displayIndex - 2] != 0)
+        {
+            int gi = displayIndex - 2;
+            g_gainDialDownTick[gi] = 0;
+            ++g_gainPressGen[gi]; // cancel pending hold timer
+            if (g_gainHoldFired[gi].exchange(false))
+            {
+                // Mute already toggled while held.
+            }
+            else
+            {
+                // Short press: gain back to 0 dB (0.5).
+                {
+                    std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                    g_gainDbKnown[gi] = true;
+                    g_gainDb[gi] = 0.0f;
+                }
+                PipeSend(std::string("{\"type\":\"biduleOscFloat\",\"address\":\"/") + kGainTargets[gi] +
+                         "/Gain\",\"value\":0.5}");
+                Log("[SD] hwdisplay: %s gain reset to 0 dB", kGainTitles[gi]);
+            }
             UpdateAllHwDisplays();
         }
     }
@@ -3651,6 +4006,44 @@ static void HandleSdEvent(const std::string& json)
             std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
             auto it = g_hwDisplayIndexByContext.find(context);
             if (it != g_hwDisplayIndexByContext.end()) displayIndex = it->second;
+        }
+        if (displayIndex >= 2 && displayIndex <= 4 && HwSubActive(HW_MODE_AUDIO) && event == "dialDown")
+        {
+            // Hold >= kDialHoldMs toggles mute immediately; dialUp before that resets gain.
+            int gi = displayIndex - 2;
+            g_gainDialDownTick[gi] = GetTickCount64();
+            g_gainHoldFired[gi] = false;
+            unsigned gen = ++g_gainPressGen[gi];
+            std::thread([gi, gen]() {
+                Sleep(static_cast<DWORD>(kDialHoldMs));
+                if (g_gainPressGen[gi].load() != gen) return;
+                g_gainHoldFired[gi] = true;
+                // Hold: toggle mute (/GAIN_xxx/Mode 1 = mute, 0 = processing).
+                bool muted;
+                {
+                    std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                    g_gainMuted[gi] = !g_gainMuted[gi];
+                    muted = g_gainMuted[gi];
+                }
+                PipeSend(std::string("{\"type\":\"biduleOscFloat\",\"address\":\"/") + kGainTargets[gi] +
+                         "/Mode\",\"value\":" + (muted ? "1" : "0") + "}");
+                Log("[SD] hwdisplay: %s %s", kGainTitles[gi], muted ? "MUTE" : "unmute");
+                UpdateAllHwDisplays();
+            }).detach();
+        }
+        else if (displayIndex >= 2 && displayIndex <= 4 && HwSubActive(HW_MODE_AUDIO))
+        {
+            // Touch tap: gain back to 0 dB (0.5).
+            int gi = displayIndex - 2;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                g_gainDbKnown[gi] = true;
+                g_gainDb[gi] = 0.0f;
+            }
+            PipeSend(std::string("{\"type\":\"biduleOscFloat\",\"address\":\"/") + kGainTargets[gi] +
+                     "/Gain\",\"value\":0.5}");
+            Log("[SD] hwdisplay: %s gain reset to 0 dB", kGainTitles[gi]);
+            UpdateAllHwDisplays();
         }
         if (displayIndex == 0 && g_hwMain.load() != MAIN_HAUPTWERK &&
             g_dspSub[g_hwMain.load() - 1].load() == DSP_SUB_AUDIO)
@@ -3690,6 +4083,30 @@ static void HandleSdEvent(const std::string& json)
         {
             PipeSend("{\"type\":\"hwDbStep\",\"value\":0,\"count\":1}");
             Log("[SD] hwdisplay: master dB reset");
+        }
+    }
+    else if ((event == "dialDown" || event == "dialUp" || event == "dialRotate" || event == "touchTap") &&
+             action == "com.ahlbornbridge.status")
+    {
+        // AhlbornBridge XL status panel: dial 5 press toggles the Hauptwerk main
+        // window hidden/visible. Other dial events are consumed here so they never
+        // reach the test gauge handler (which would overwrite the panel).
+        if (event == "dialDown")
+        {
+            int displayIndex = -1;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                auto it = g_statusDisplayByContext.find(context);
+                if (it != g_statusDisplayByContext.end()) displayIndex = it->second;
+            }
+            int wm = g_hwWindowMode.load();
+            if (displayIndex == 5 && g_pipeConnected.load() && wm != 0)
+            {
+                // The bridge pushes the new window state (midiActivity.hwWindow),
+                // which refreshes the HIDDEN/VISIBLE badge.
+                PipeSend("{\"type\":\"toggleHauptwerkWindow\"}");
+                Log("[SD] status: toggle Hauptwerk window (currently %s)", wm == 2 ? "VISIBLE" : "HIDDEN");
+            }
         }
     }
     else if (event == "dialRotate")
@@ -4063,26 +4480,45 @@ static void HandleSdEvent(const std::string& json)
             Log("[SD] keyDown: organ button %d hold tracking started (ctx=%.40s, loaded=%d)",
                 organIndex, context.c_str(), loaded);
 
+            // Immediate visual feedback on this organ's key (on every device).
+            UpdateOrganButtons(organIndex);
+
             std::string holdContext = context;
             std::thread([holdContext, organIndex, downTick]() {
-                Sleep(2000);
-
+                // Animate the hold progress on the key until the threshold is
+                // reached or the key is released.
                 bool shouldTrigger = false;
+                for (;;)
                 {
-                    std::lock_guard<std::mutex> kl(g_keyDownMutex);
-                    auto it = g_keyDownTickByContext.find(holdContext);
-                    if (it != g_keyDownTickByContext.end()
-                        && it->second.downTick == downTick
-                        && it->second.organIndex == organIndex
-                        && !it->second.longTriggered)
+                    Sleep(100);
+                    bool stillHeld = false;
                     {
-                        it->second.longTriggered = true;
-                        shouldTrigger = true;
+                        std::lock_guard<std::mutex> kl(g_keyDownMutex);
+                        auto it = g_keyDownTickByContext.find(holdContext);
+                        if (it != g_keyDownTickByContext.end()
+                            && it->second.downTick == downTick
+                            && it->second.organIndex == organIndex
+                            && !it->second.longTriggered)
+                        {
+                            stillHeld = true;
+                            if (GetTickCount64() - downTick >= kOrganHoldMs)
+                            {
+                                it->second.longTriggered = true;
+                                shouldTrigger = true;
+                            }
+                        }
                     }
+                    if (!stillHeld || shouldTrigger)
+                        break;
+                    UpdateOrganButtons(organIndex);
                 }
 
                 if (!shouldTrigger)
+                {
+                    // Released before the threshold: restore the normal key image.
+                    UpdateOrganButtons(organIndex);
                     return;
+                }
 
                 int loadedNow = 0;
                 {
@@ -4092,16 +4528,19 @@ static void HandleSdEvent(const std::string& json)
 
                 if (organIndex == loadedNow && loadedNow > 0)
                 {
-                    Log("[SD] hold threshold reached (2000 ms) on loaded organ %d -> unload organ", organIndex);
+                    Log("[SD] hold threshold reached (%llu ms) on loaded organ %d -> unload organ", (unsigned long long)kOrganHoldMs, organIndex);
                     g_freezeSwitchStateDuringUnload.store(true);
+                    g_unloadPendingTick = GetTickCount64();
+                    g_unloadPendingIndex = organIndex;
                     PipeSend("{\"type\":\"unload\"}");
                 }
                 else
                 {
-                    Log("[SD] hold threshold reached (2000 ms) on unloaded organ %d -> load organ", organIndex);
+                    Log("[SD] hold threshold reached (%llu ms) on unloaded organ %d -> load organ", (unsigned long long)kOrganHoldMs, organIndex);
                     StartOrganRequest(organIndex);
                     PipeSend("{\"type\":\"load\",\"index\":" + std::to_string(organIndex) + "}");
                 }
+                UpdateOrganButtons(organIndex);
             }).detach();
             }
         }
@@ -4187,6 +4626,10 @@ static void HandleSdEvent(const std::string& json)
 
         if (!hasHold)
             return;
+
+        // Released before the hold threshold: drop the hold-progress visual.
+        if (hold.organIndex > 0 && !hold.longTriggered)
+            UpdateOrganButtons(hold.organIndex);
 
         ULONGLONG heldMs = GetTickCount64() - hold.downTick;
 
@@ -4630,33 +5073,39 @@ static bool ParseArgs(int argc, char* argv[])
 // ─── Main ───────────────────────────────────────────────────────────────
 
 // Numpad 1-6 select which +XL dial is controlled (default 6 = sub-mode);
-// numpad +/- simulate one tick of that dial while an organ is loaded.
+// numpad +/- simulate one tick of that dial, numpad Enter a press. With an
+// organ loaded the Hauptwerk Display dials are driven, otherwise the
+// AhlbornBridge XL status panel dials (dial 6 press = Hauptwerk hide/show).
 // Keys are not swallowed; autorepeat is ignored (one step per press).
 static std::atomic<int> g_numpadDial{ 5 };
 
-static void SimulateDialEvent(int ticks)
+static void SimulateDialEvent(int ticks, bool release = false)
 {
+    bool organLoaded;
     {
         std::lock_guard<std::mutex> sl(g_stateMutex);
-        if (g_loadedOrganIndex <= 0) return;
+        organLoaded = g_loadedOrganIndex > 0;
     }
     int dial = g_numpadDial.load();
+    const char* action = organLoaded ? "com.ahlbornbridge.hwdisplay" : "com.ahlbornbridge.status";
     std::string context;
     {
         std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
-        for (const auto& kv : g_hwDisplayIndexByContext)
+        const auto& contexts = organLoaded ? g_hwDisplayIndexByContext : g_statusDisplayByContext;
+        for (const auto& kv : contexts)
             if (kv.second == dial) { context = kv.first; break; }
     }
-    if (context.empty()) { Log("[SD] numpad: dial %d not visible", dial + 1); return; }
+    if (context.empty()) { Log("[SD] numpad: dial %d not visible (%s)", dial + 1, action); return; }
     if (ticks == 0)
     {
-        Log("[SD] numpad Enter -> dial %d press", dial + 1);
-        HandleSdEvent("{\"event\":\"dialDown\",\"action\":\"com.ahlbornbridge.hwdisplay\",\"context\":\"" + context +
+        Log("[SD] numpad Enter -> dial %d %s (%s)", dial + 1, release ? "release" : "press", action);
+        HandleSdEvent(std::string("{\"event\":\"") + (release ? "dialUp" : "dialDown") +
+                      "\",\"action\":\"" + action + "\",\"context\":\"" + context +
                       "\",\"payload\":{}}");
         return;
     }
-    Log("[SD] numpad %c -> dial %d", ticks > 0 ? '+' : '-', dial + 1);
-    HandleSdEvent("{\"event\":\"dialRotate\",\"action\":\"com.ahlbornbridge.hwdisplay\",\"context\":\"" + context +
+    Log("[SD] numpad %c -> dial %d (%s)", ticks > 0 ? '+' : '-', dial + 1, action);
+    HandleSdEvent(std::string("{\"event\":\"dialRotate\",\"action\":\"") + action + "\",\"context\":\"" + context +
                   "\",\"payload\":{\"ticks\":" + std::to_string(ticks) + "}}");
 }
 
@@ -4680,8 +5129,11 @@ static LRESULT CALLBACK NumpadHookProc(int nCode, WPARAM wParam, LPARAM lParam)
                 s_enterDown = true;
                 std::thread([]() { SimulateDialEvent(0); }).detach();
             }
-            else if (up)
+            else if (up && s_enterDown)
+            {
                 s_enterDown = false;
+                std::thread([]() { SimulateDialEvent(0, true); }).detach();
+            }
         }
         bool* state = kb->vkCode == VK_ADD ? &s_addDown : (kb->vkCode == VK_SUBTRACT ? &s_subDown : nullptr);
         if (state)

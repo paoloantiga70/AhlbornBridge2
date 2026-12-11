@@ -93,6 +93,8 @@ static constexpr int kMaxInputSlots  = 16;
 static constexpr int kMaxOutputSlots = 16;
 static std::atomic<DWORD> g_inputSlotLastMsg[kMaxInputSlots]   = {};
 static std::atomic<DWORD> g_outputSlotLastMsg[kMaxOutputSlots] = {};
+// Last output tick excluding Active Sensing (0xFE), for the Stream Deck LED.
+static std::atomic<DWORD> g_bridgeOutNonFeTick{ 0 };
 
 std::atomic<uint64_t> noteState[kChannels][2] = {};
 std::atomic<uint64_t> outputNoteState[kChannels][2] = {};
@@ -174,6 +176,25 @@ int GetHauptwerkVirtualBState()
 {
     return PortActivityState(g_hHwVirtualBIn != nullptr,
         g_hwVirtualBLastMsgTick.load(std::memory_order_relaxed), 15000);
+}
+
+DWORD GetMidiOutputLastMsgByDeviceName(const std::wstring& deviceName);
+bool IsMidiOutputDeviceOpen();
+
+int GetBridgeVirtualPortState()
+{
+    return PortActivityState(IsMidiOutputDeviceOpen(),
+        GetMidiOutputLastMsgByDeviceName(L"AhlbornBridge Virtual Port"), 15000);
+}
+
+void GetMidiActivityStates(DWORD windowMs, int& bridge, int& hwOut, int& display)
+{
+    bridge = PortActivityState(IsMidiOutputDeviceOpen(),
+        g_bridgeOutNonFeTick.load(std::memory_order_relaxed), windowMs);
+    hwOut = PortActivityState(g_hHwVirtualBIn != nullptr,
+        g_hwVirtualBLastMsgTick.load(std::memory_order_relaxed), windowMs);
+    display = PortActivityState(g_hDisplayPortBIn != nullptr,
+        g_displayPortBLastMsgTick.load(std::memory_order_relaxed), windowMs);
 }
 
 void CloseHauptwerkProcess();
@@ -366,6 +387,8 @@ namespace
                         LogMidiMonitorEvent(false, GetMidiOutDeviceName(out), msg);
                         if (slot < kMaxOutputSlots)
                             g_outputSlotLastMsg[slot].store(GetTickCount(), std::memory_order_relaxed);
+                        if ((msg & 0xFF) != 0xFE)
+                            g_bridgeOutNonFeTick.store(GetTickCount(), std::memory_order_relaxed);
                     }
                     ++slot;
                 }
@@ -386,6 +409,8 @@ namespace
                         LogMidiMonitorEvent(false, GetMidiOutDeviceName(out), msg);
                         if (slot < kMaxOutputSlots)
                             g_outputSlotLastMsg[slot].store(GetTickCount(), std::memory_order_relaxed);
+                        if ((msg & 0xFF) != 0xFE)
+                            g_bridgeOutNonFeTick.store(GetTickCount(), std::memory_order_relaxed);
                     }
                     ++slot;
                 }
@@ -983,6 +1008,39 @@ namespace
         return title;
     }
 
+    std::wstring TrimOrganName(const std::wstring& name)
+    {
+        size_t first = 0;
+        size_t last = name.size();
+        while (first < last && iswspace(name[first])) ++first;
+        while (last > first && iswspace(name[last - 1])) --last;
+        return name.substr(first, last - first);
+    }
+
+    // Returns the 0-based index of the organ whose name matches the title read
+    // from the Hauptwerk UI, or -1. An exact match wins; otherwise leading and
+    // trailing whitespace is ignored, because a Hauptwerk definition name can
+    // end with a space (e.g. "Velesovo Surround ") while the UI title is trimmed.
+    int FindOrganNameIndex(const std::vector<std::wstring>& names, const std::wstring& title)
+    {
+        if (title.empty())
+            return -1;
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            if (!names[i].empty() && names[i] == title)
+                return static_cast<int>(i);
+        }
+        const std::wstring trimmedTitle = TrimOrganName(title);
+        if (trimmedTitle.empty())
+            return -1;
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            if (!names[i].empty() && TrimOrganName(names[i]) == trimmedTitle)
+                return static_cast<int>(i);
+        }
+        return -1;
+    }
+
     std::wstring GetInstalledOrganOutputDeviceName(int installedOrganIndex)
     {
         if (installedOrganIndex <= 0)
@@ -1298,10 +1356,11 @@ namespace
         if (!organTitle.empty())
         {
             std::vector<InstalledOrganInfo> organs = LoadInstalledOrganInfos();
+            const std::wstring trimmedTitle = TrimOrganName(organTitle);
             for (const auto& organ : organs)
             {
-                if ((!organ.name.empty() && _wcsicmp(organ.name.c_str(), organTitle.c_str()) == 0) ||
-                    (!organ.displayName.empty() && _wcsicmp(organ.displayName.c_str(), organTitle.c_str()) == 0))
+                if ((!organ.name.empty() && _wcsicmp(TrimOrganName(organ.name).c_str(), trimmedTitle.c_str()) == 0) ||
+                    (!organ.displayName.empty() && _wcsicmp(TrimOrganName(organ.displayName).c_str(), trimmedTitle.c_str()) == 0))
                 {
                     uid = !organ.uniqueOrganId.empty() ? organ.uniqueOrganId : organ.id;
                     break;
@@ -2032,57 +2091,54 @@ namespace
                         titleExtracted = true;
 
                         // Compare with standby organs stored in Settings.xml
-                        // using exact match on the cleaned organ title.
+                        // (exact match, then ignoring surrounding whitespace).
                         std::vector<std::wstring> standbyNames = LoadStandbyOrganNames();
-                        for (int idx = 0; idx < 32; ++idx)
+                        int idx = FindOrganNameIndex(standbyNames, title);
+                        if (idx >= 0 && idx < 32)
                         {
-                            if (!standbyNames[idx].empty() && title == standbyNames[idx])
-                            {
-                                printf("[OrganLoadingWatch] MATCH Standby_Organ0%d: %S\n",
-                                    idx + 1, standbyNames[idx].c_str());
+                            printf("[OrganLoadingWatch] MATCH Standby_Organ0%d: %S\n",
+                                idx + 1, standbyNames[idx].c_str());
 
-                                g_currentLoadedFavoriteIndex = idx + 1;
-                                printf("[OrganLoadingWatch] g_currentLoadedFavoriteIndex = %d\n", idx + 1);
+                            g_currentLoadedFavoriteIndex = idx + 1;
+                            printf("[OrganLoadingWatch] g_currentLoadedFavoriteIndex = %d\n", idx + 1);
 
-                                // Send MIDI out: BF 50 <1-based index>
-                                DWORD midiMsg = CC_ch16 | (BF_0x50 << 8) | ((idx + 1) << 16);
-                                EnqueueMidiOutMessage(midiMsg);
-                                printf("[OrganLoadingWatch] Sent MIDI BF 50 %02X\n", idx + 1);
-                                break;
-                            }
+                            // Send MIDI out: BF 50 <1-based index>
+                            DWORD midiMsg = CC_ch16 | (BF_0x50 << 8) | ((idx + 1) << 16);
+                            EnqueueMidiOutMessage(midiMsg);
+                            printf("[OrganLoadingWatch] Sent MIDI BF 50 %02X\n", idx + 1);
                         }
 
                         // Also compare with the installed organs list so that BF 51
                         // buttons are lit correctly when the Stream Deck starts late.
                         std::vector<std::wstring> installedNames = LoadInstalledOrganNames();
-                        for (int iidx = 0; iidx < static_cast<int>(installedNames.size()); ++iidx)
+                        int iidx = FindOrganNameIndex(installedNames, title);
+                        if (iidx < 0)
                         {
-                            if (!installedNames[iidx].empty() && title == installedNames[iidx])
-                            {
-                                if (!g_pendingOrganLoad.load() && !reroutedManualLoad)
-                                {
-                                    reroutedManualLoad = true;
-                                    printf("[AudioPreload] Manual organ load detected: %S (index=%d). Cancelling and rerouting through deferred preload flow.\n",
-                                        installedNames[iidx].c_str(), iidx + 1);
-                                    g_pendingManualRerouteInstalledOrganIndex.store(iidx + 1);
-                                    PostMessageW(hWnd, WM_KEYDOWN, VK_RETURN, 0);
-                                    PostMessageW(hWnd, WM_KEYUP, VK_RETURN, 0);
-                                    printf("[AudioPreload] Manual organ load marked for reroute after cancel confirmation (index=%d).\n", iidx + 1);
-                                    break;
-                                }
+                            printf("[OrganLoadingWatch] NO MATCH for '%S' among %d installed organ(s).\n",
+                                title.c_str(), static_cast<int>(installedNames.size()));
+                        }
+                        else if (!g_pendingOrganLoad.load() && !reroutedManualLoad)
+                        {
+                            reroutedManualLoad = true;
+                            printf("[AudioPreload] Manual organ load detected: %S (index=%d). Cancelling and rerouting through deferred preload flow.\n",
+                                installedNames[iidx].c_str(), iidx + 1);
+                            g_pendingManualRerouteInstalledOrganIndex.store(iidx + 1);
+                            PostMessageW(hWnd, WM_KEYDOWN, VK_RETURN, 0);
+                            PostMessageW(hWnd, WM_KEYUP, VK_RETURN, 0);
+                            printf("[AudioPreload] Manual organ load marked for reroute after cancel confirmation (index=%d).\n", iidx + 1);
+                        }
+                        else
+                        {
+                            printf("[OrganLoadingWatch] MATCH InstalledOrgan %d: %S\n",
+                                iidx + 1, installedNames[iidx].c_str());
 
-                                printf("[OrganLoadingWatch] MATCH InstalledOrgan %d: %S\n",
-                                    iidx + 1, installedNames[iidx].c_str());
+                            g_currentLoadedInstalledOrganIndex = iidx + 1;
+                            printf("[OrganLoadingWatch] g_currentLoadedInstalledOrganIndex = %d\n", iidx + 1);
 
-                                g_currentLoadedInstalledOrganIndex = iidx + 1;
-                                printf("[OrganLoadingWatch] g_currentLoadedInstalledOrganIndex = %d\n", iidx + 1);
-
-                                // Send MIDI out: BF 51 <1-based index>
-                                DWORD midiMsg = CC_ch16 | (BF_0x51 << 8) | ((iidx + 1) << 16);
-                                EnqueueMidiOutMessage(midiMsg);
-                                printf("[OrganLoadingWatch] Sent MIDI BF 51 %02X\n", iidx + 1);
-                                break;
-                            }
+                            // Send MIDI out: BF 51 <1-based index>
+                            DWORD midiMsg = CC_ch16 | (BF_0x51 << 8) | ((iidx + 1) << 16);
+                            EnqueueMidiOutMessage(midiMsg);
+                            printf("[OrganLoadingWatch] Sent MIDI BF 51 %02X\n", iidx + 1);
                         }
                     }
                 }
@@ -2583,6 +2639,11 @@ void TriggerTrayIconStartupFlash()
 void StopTrayIconFlashing()
 {
     g_trayFlashActive = false;
+}
+
+bool IsTrayIconFlashing()
+{
+    return g_trayFlashActive.load();
 }
 
 bool EnqueueMidiOutMessage(DWORD msg)

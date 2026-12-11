@@ -63,6 +63,9 @@ DWORD GetHauptwerkVirtualBLastMsgTime();
 // 0 = input not open, 1 = open/no recent data, 2 = data received recently.
 int GetDisplayPortBState();
 int GetHauptwerkVirtualBState();
+int GetBridgeVirtualPortState();
+void GetMidiActivityStates(DWORD windowMs, int& bridge, int& hwOut, int& display);
+bool IsTrayIconFlashing();
 void RefreshMidiDeviceStatus();
 void CleanupMidiLocks();
 void CALLBACK MidiInProc(

@@ -8,8 +8,8 @@
 // ---------------------------------------------------------------
 #define APP_VERSION_MAJOR 1
 #define APP_VERSION_MINOR 4
-#define APP_VERSION_PATCH 128
-inline constexpr const	char* APP_VERSION = "1.4.128";
+#define APP_VERSION_PATCH 171
+inline constexpr const	char* APP_VERSION = "1.4.171";
 
 // GitHub repository for auto-update checks.
 // Change these to match your GitHub repository.

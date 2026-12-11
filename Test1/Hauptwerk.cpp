@@ -1762,12 +1762,69 @@ namespace
         }
     }
 
+    // /GAIN_xxx/Amplitude <float dB>  — gain plugin output (Bidule sends dB).
+    void OnAmplitude(const std::string& target, const OscMessage& msg)
+    {
+        float db = 0.0f;
+        if (msg.hasString && !msg.stringArg.empty())
+        {
+            // Bidule may send the display text, e.g. "-3.50 dB" or "-inf dB".
+            const char* s = msg.stringArg.c_str();
+            while (*s == ' ') ++s;
+            if (_strnicmp(s, "-inf", 4) == 0)
+                db = -144.0f;
+            else
+            {
+                char* end = nullptr;
+                db = strtof(s, &end);
+                if (end == s)
+                {
+                    printf("[OSC] Amplitude from %s: unparsable '%s' — ignored.\n",
+                           target.c_str(), msg.stringArg.c_str());
+                    return;
+                }
+            }
+        }
+        else if (msg.hasFloat)
+            db = msg.floatArg;
+        else
+        {
+            printf("[OSC] Amplitude from %s without argument — ignored.\n", target.c_str());
+            return;
+        }
+        printf("[OSC] Amplitude from %s: %.4f dB\n", target.c_str(), db);
+        NotifyStreamDeckDspValue(target, "Amplitude", db);
+    }
+
+    // /GAIN_xxx/Gain <float 0..1>  — gain plugin normalized value (-30..+30 dB).
+    void OnGain(const std::string& target, const OscMessage& msg)
+    {
+        if (!msg.hasFloat)
+        {
+            printf("[OSC] Gain from %s without float arg — ignored.\n", target.c_str());
+            return;
+        }
+        printf("[OSC] Gain from %s: %.6f (%.1f dB)\n", target.c_str(), msg.floatArg, msg.floatArg * 60.0f - 30.0f);
+        NotifyStreamDeckDspValue(target, "Gain", msg.floatArg);
+    }
+
+    // /GAIN_xxx/Mode <0|1>  — gain plugin mode (0 = processing, 1 = mute).
+    void OnGainMode(const std::string& target, const OscMessage& msg)
+    {
+        if (!msg.hasFloat) return;
+        printf("[OSC] Mode from %s: %.0f\n", target.c_str(), msg.floatArg);
+        NotifyStreamDeckDspValue(target, "Mode", msg.floatArg);
+    }
+
     // ----- Dispatch tables (extend by adding rows) ------------------------
 
     const std::vector<OscCommand> g_dspCommands = {
+        { "Mode", &OnGainMode },
         { "IR_Autom", &OnIrAutom },
         { "RvrbTime", &OnRvrbTime },
         { "MstInLvl", &OnMstInLvl },
+        { "Amplitude", &OnAmplitude },
+        { "Gain", &OnGain },
         { "Empty_profile", &OnEmptyProfile },
         // Add more DSP parameter commands here.
     };
@@ -1776,6 +1833,8 @@ namespace
         { "Level", &OnAudioLevel },
         // Bidule streams the real-time meter as /AUDIO_FRONT_L/Maximum_sample.
         { "Maximum_sample", &OnAudioLevel },
+        { "Amplitude", &OnAmplitude },
+        { "Gain", &OnGain },
         // Add more audio-level commands here.
     };
 

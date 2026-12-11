@@ -518,6 +518,7 @@ static std::string BuildStateJson(int loadedIndex)
            ",\"midiHwFeedback\":" + std::to_string(GetHauptwerkVirtualBState()) +
            ",\"midiVirtualB\":" + std::string(IsMidiOutputDeviceOpen() ? "true" : "false") +
            ",\"midiDisplayPort\":" + std::to_string(GetDisplayPortBState()) +
+           ",\"midiBridgePort\":" + std::to_string(GetBridgeVirtualPortState()) +
            ",\"biduleRunning\":" + std::string((IsProcessRunningByName(L"bidule.exe") || IsProcessRunningByName(L"Bidule.exe")) ? "true" : "false") + "}";
 }
 
@@ -635,6 +636,34 @@ static void HandlePipeMessage(const std::string& msg)
         NotifyStreamDeckAltiverbUiState(newState);
         PipeSend(std::string("{\"type\":\"ack\",\"command\":\"toggleAltiverbUi\",\"open\":") +
             (newState ? "true" : "false") + "}");
+    }
+    else if (msg.find("\"toggleHauptwerkWindow\"") != std::string::npos)
+    {
+        // Stream Deck +XL (AhlbornBridge XL, dial 5 press): hide/show the Hauptwerk main window.
+        HWND hwMain = g_hauptwerkMainWindow.load();
+        bool visible = false;
+        if (hwMain != nullptr && IsWindow(hwMain))
+        {
+            if (IsWindowVisible(hwMain))
+            {
+                ShowWindow(hwMain, SW_HIDE);
+                printf("[PipeServer] Hauptwerk main window hidden (Stream Deck).\n");
+            }
+            else
+            {
+                // SW_SHOW keeps a maximized window maximized; restore only if minimized.
+                ShowWindow(hwMain, IsIconic(hwMain) ? SW_RESTORE : SW_SHOW);
+                SetForegroundWindow(hwMain);
+                visible = true;
+                printf("[PipeServer] Hauptwerk main window shown (Stream Deck).\n");
+            }
+        }
+        else
+        {
+            printf("[PipeServer] Toggle Hauptwerk window ignored: no Hauptwerk main window.\n");
+        }
+        PipeSend(std::string("{\"type\":\"ack\",\"command\":\"toggleHauptwerkWindow\",\"visible\":") +
+            (visible ? "true" : "false") + "}");
     }
     else if (msg.find("\"toggleActiveSensing\"") != std::string::npos)
     {
@@ -939,6 +968,32 @@ void StartStreamDeckPipeServer()
     g_pipeStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_pipeServerThread = CreateThread(nullptr, 0, PipeServerThread, nullptr, 0, nullptr);
     std::thread([]() { UpdateStreamDeckProfileTitles(); }).detach();
+    // Real-time MIDI activity LEDs: push only on change, 50 ms sampling,
+    // "active" = data within the last 200 ms.
+    std::thread([]() {
+        int last[5] = { -1, -1, -1, -1, -1 };
+        bool wasConnected = false;
+        while (g_pipeStopEvent && WaitForSingleObject(g_pipeStopEvent, 50) == WAIT_TIMEOUT)
+        {
+            bool connected = g_pipeConnected;
+            if (!connected) { wasConnected = false; continue; }
+            int b, h, d;
+            GetMidiActivityStates(200, b, h, d);
+            int boot = IsTrayIconFlashing() ? 1 : 0;
+            // Hauptwerk main window: 0 = none, 1 = hidden, 2 = visible.
+            HWND hwMain = g_hauptwerkMainWindow.load();
+            int hwWin = (hwMain && IsWindow(hwMain)) ? (IsWindowVisible(hwMain) ? 2 : 1) : 0;
+            if (!wasConnected || b != last[0] || h != last[1] || d != last[2] || boot != last[3] || hwWin != last[4])
+            {
+                last[0] = b; last[1] = h; last[2] = d; last[3] = boot; last[4] = hwWin;
+                wasConnected = true;
+                PipeSend("{\"type\":\"midiActivity\",\"bridge\":" + std::to_string(b) +
+                         ",\"hwOut\":" + std::to_string(h) + ",\"display\":" + std::to_string(d) +
+                         ",\"booting\":" + std::to_string(boot) +
+                         ",\"hwWindow\":" + std::to_string(hwWin) + "}");
+            }
+        }
+    }).detach();
     printf("[Startup] StreamDeck pipe server started.\n");
 }
 
@@ -1434,9 +1489,12 @@ void NotifyStreamDeckDspValue(const std::string& dspTarget, const std::string& p
     snprintf(valueBuf, sizeof(valueBuf), "%.5f", value);
     std::string msg = std::string("{\"type\":\"dspValue\",\"dsp\":\"") +
              EscapeJsonString(dspTarget) + "\",\"param\":\"" +
-             EscapeJsonString(param) + "\",\"value\":" + valueBuf + "}";
-    printf("[NotifyStreamDeckDspValue] Sending: %s\n", msg.c_str());
-    PipeSend(msg);
+                       EscapeJsonString(param) + "\",\"value\":" + valueBuf + "}";
+             // Real-time audio meters (AUDIO_FRONT_L, AUDIO_SIDE_L, AUDIO_REAR_L, ...)
+             // stream at high rate: do not echo them to the debug console.
+             if (dspTarget.rfind("AUDIO_", 0) != 0)
+                 printf("[NotifyStreamDeckDspValue] Sending: %s\n", msg.c_str());
+             PipeSend(msg);
 }
 
 void NotifyStreamDeckSwitchState(int switchIndex, bool isOn)

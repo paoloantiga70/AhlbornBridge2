@@ -50,8 +50,13 @@ Source: "{#SourceBase}\layouts\*"; DestDir: "{app}\layouts"; Flags: ignoreversio
 ; The host app updates its contents in place at runtime with the local device UUID.
 Source: "{#SourceBase}\OrganLoaded.streamDeckProfile"; DestDir: "{app}"; Flags: ignoreversion
 ; Stream Deck +XL (20GBX9901) profiles, declared in manifest.json Profiles.
-Source: "{#SourceBase}\AhlbornBridge XL.streamDeckProfile"; DestDir: "{app}"; Flags: ignoreversion
+; "AhlbornBridge XL" is NOT bundled: the bridge generates it at startup from
+; the installed organs (Settings.xml) when the package is missing.
 Source: "{#SourceBase}\OrganLoaded XL.streamDeckProfile"; DestDir: "{app}"; Flags: ignoreversion
+
+[InstallDelete]
+; Remove any stale bundled copy so the bridge regenerates it with all organs.
+Type: files; Name: "{app}\AhlbornBridge XL.streamDeckProfile"
 
 [Code]
 // Stop Stream Deck before install, restart after
