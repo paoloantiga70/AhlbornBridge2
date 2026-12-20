@@ -55,3 +55,5 @@ void CloseSettingsWindowIfAutoClose();
 void NotifyOrganInfoTitleChanged();
 void NotifyHauptwerkStopMappingsChanged();
 bool EnsureBiduleVisibleViaTrayToggle();
+// Updates the "hide Hauptwerk" checkbox of an open Settings window (any thread).
+void SyncHideHauptwerkOnConsolePowerOnCheck(bool enabled);

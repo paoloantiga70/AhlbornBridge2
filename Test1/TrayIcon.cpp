@@ -3005,6 +3005,16 @@ void NotifyHauptwerkStopMappingsChanged()
     PostMessageW(g_settingsHwnd, WM_HAUPTWERK_STOP_MAPPINGS_CHANGED, 0, 0);
 }
 
+void SyncHideHauptwerkOnConsolePowerOnCheck(bool enabled)
+{
+    HWND page = g_settingsHauptwerkPageHwnd;
+    if (!page || !IsWindow(page))
+        return;
+    HWND hCheck = GetDlgItem(page, kHideHauptwerkOnConsolePowerOnCheckId);
+    if (hCheck)
+        PostMessageW(hCheck, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
 bool EnsureBiduleVisibleViaTrayToggle()
 {
     if (IsBiduleWindowVisible())

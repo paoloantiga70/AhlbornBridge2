@@ -5,6 +5,7 @@
 #include "StreamDeck_profiler.h"
 #include "Midi2Endpoint.h"
 #include "Version.h"
+#include "TrayIcon.h"
 #include <algorithm>
 #include <windows.h>
 #include <mmsystem.h>
@@ -25,6 +26,9 @@
 // Never added to g_midiOuts so MidiInProc never writes back to it.
 static HMIDIOUT g_hPhysicalOut = nullptr;
 static std::wstring g_physicalOutOpenedName;
+
+// Hauptwerk start mode pushed to the Stream Deck: 1 = start hidden, 0 = visible.
+static std::atomic<int> g_hwStartHidden{ 1 };
 
 // ---------------------------------------------------------------------------
 // Cached AhlbornSwitchInfo list — populated once per organ load so that
@@ -808,6 +812,19 @@ static void HandlePipeMessage(const std::string& msg)
         PipeSend(std::string("{\"type\":\"ack\",\"command\":\"toggleHauptwerkWindow\",\"visible\":") +
             (visible ? "true" : "false") + "}");
     }
+    else if (msg.find("\"toggleHauptwerkStartMode\"") != std::string::npos)
+    {
+        // Stream Deck +XL status strip (dials 5-6): start Hauptwerk hidden or visible.
+        bool startHidden = true;
+        LoadHideHauptwerkOnConsolePowerOn(startHidden);
+        startHidden = !startHidden;
+        SaveHideHauptwerkOnConsolePowerOn(startHidden);
+        g_hwStartHidden = startHidden ? 1 : 0;
+        SyncHideHauptwerkOnConsolePowerOnCheck(startHidden);
+        printf("[PipeServer] Hauptwerk start mode set to %s (Stream Deck).\n", startHidden ? "HIDDEN" : "VISIBLE");
+        PipeSend(std::string("{\"type\":\"ack\",\"command\":\"toggleHauptwerkStartMode\",\"hidden\":") +
+            (startHidden ? "true" : "false") + "}");
+    }
     else if (msg.find("\"toggleActiveSensing\"") != std::string::npos)
     {
         bool newState = !g_activeSensingEnabled.load();
@@ -1115,8 +1132,9 @@ void StartStreamDeckPipeServer()
     // Real-time MIDI activity LEDs: push only on change, 50 ms sampling,
     // "active" = data within the last 200 ms.
     std::thread([]() {
-        int last[5] = { -1, -1, -1, -1, -1 };
+        int last[6] = { -1, -1, -1, -1, -1, -1 };
         bool wasConnected = false;
+        unsigned tick = 0;
         while (g_pipeStopEvent && WaitForSingleObject(g_pipeStopEvent, 50) == WAIT_TIMEOUT)
         {
             bool connected = g_pipeConnected;
@@ -1127,14 +1145,25 @@ void StartStreamDeckPipeServer()
             // Hauptwerk main window: 0 = none, 1 = hidden, 2 = visible.
             HWND hwMain = g_hauptwerkMainWindow.load();
             int hwWin = (hwMain && IsWindow(hwMain)) ? (IsWindowVisible(hwMain) ? 2 : 1) : 0;
-            if (!wasConnected || b != last[0] || h != last[1] || d != last[2] || boot != last[3] || hwWin != last[4])
+            // Hauptwerk start mode (Settings > Hauptwerk), re-read about once per second
+            // so changes made in the Settings window reach the Stream Deck too.
+            if (!wasConnected || (++tick % 20) == 0)
             {
-                last[0] = b; last[1] = h; last[2] = d; last[3] = boot; last[4] = hwWin;
+                bool startHidden = true;
+                LoadHideHauptwerkOnConsolePowerOn(startHidden);
+                g_hwStartHidden = startHidden ? 1 : 0;
+            }
+            int startHidden = g_hwStartHidden.load();
+            if (!wasConnected || b != last[0] || h != last[1] || d != last[2] || boot != last[3] || hwWin != last[4] ||
+                startHidden != last[5])
+            {
+                last[0] = b; last[1] = h; last[2] = d; last[3] = boot; last[4] = hwWin; last[5] = startHidden;
                 wasConnected = true;
                 PipeSend("{\"type\":\"midiActivity\",\"bridge\":" + std::to_string(b) +
                          ",\"hwOut\":" + std::to_string(h) + ",\"display\":" + std::to_string(d) +
                          ",\"booting\":" + std::to_string(boot) +
-                         ",\"hwWindow\":" + std::to_string(hwWin) + "}");
+                         ",\"hwWindow\":" + std::to_string(hwWin) +
+                         ",\"hwStartHidden\":" + std::to_string(startHidden) + "}");
             }
         }
     }).detach();

@@ -3756,15 +3756,62 @@ std::wstring LoadChangelogForVersion(const std::wstring& version)
     return section.substr(first, last - first + 1);
 }
 
+// UniqueOrganID of the installed organ whose Hauptwerk settings file
+// (Config0-OrganSettings\OrganIDnnnnnnConfig...) was written most recently, i.e.
+// the organ used last. Empty when none is found.
+static std::wstring FindMostRecentlyUsedOrganId()
+{
+    std::wstring userDataRoot = GetConfiguredHauptwerkUserDataRoot();
+    if (userDataRoot.empty())
+        return {};
+    if (userDataRoot.back() == L'\\' || userDataRoot.back() == L'/')
+        userDataRoot.pop_back();
+
+    std::wstring bestId;
+    unsigned long long bestTime = 0;
+    for (const InstalledOrganInfo& organ : LoadInstalledOrganInfos())
+    {
+        if (organ.uniqueOrganId.empty())
+            continue;
+        wchar_t fileName[64];
+        swprintf_s(fileName, L"OrganID%06dConfig.OrganConfig_Hauptwerk_xml", _wtoi(organ.uniqueOrganId.c_str()));
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (!GetFileAttributesExW((userDataRoot + L"\\Config0-OrganSettings\\" + fileName).c_str(),
+                GetFileExInfoStandard, &fad))
+            continue;
+        unsigned long long t = (static_cast<unsigned long long>(fad.ftLastWriteTime.dwHighDateTime) << 32)
+            | fad.ftLastWriteTime.dwLowDateTime;
+        if (t > bestTime)
+        {
+            bestTime = t;
+            bestId = organ.uniqueOrganId;
+        }
+    }
+    return bestId;
+}
+
 std::wstring GetLastLoadedOrgan()
 {
     if (!s_lastLoadedOrganCacheValid)
     {
         std::wstring xml, optionsSection, value;
-        if (TryReadSettingsXml(xml) && TryGetSection(xml, L"Options", optionsSection)
+        if (!TryReadSettingsXml(xml))
+            return s_cachedLastLoadedOrgan;   // retry on the next call
+        if (TryGetSection(xml, L"Options", optionsSection)
             && TryGetTagStringValue(optionsSection, L"<LastLoadedOrgan>", L"</LastLoadedOrgan>", value))
             s_cachedLastLoadedOrgan = value;
         s_lastLoadedOrganCacheValid = true;
+    }
+    if (s_cachedLastLoadedOrgan.empty())
+    {
+        // Nothing recorded yet (first run after install/update): fall back to the
+        // organ Hauptwerk used last. Persisted with the next Settings.xml write.
+        std::wstring fallback = FindMostRecentlyUsedOrganId();
+        if (!fallback.empty())
+        {
+            printf("[Settings] LastLoadedOrgan not set, using most recently used organ %S.\n", fallback.c_str());
+            s_cachedLastLoadedOrgan = fallback;
+        }
     }
     return s_cachedLastLoadedOrgan;
 }

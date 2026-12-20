@@ -59,7 +59,20 @@ function Copy-PluginPackage {
         [Parameter(Mandatory)][string]$DestinationRoot
     )
 
+    # The bridge generates "AhlbornBridge*.streamDeckProfile" at runtime inside
+    # the deployed plugin folder. Keep them across redeploys: if Stream Deck
+    # restarts without them it drops those profiles from the plugin for good
+    # ("dropped embedded profile ... not found on disk").
+    $preserved = @()
     if (Test-Path $DestinationRoot) {
+        $keepDir = Join-Path $env:TEMP ('sdprofiles_keep_' + [guid]::NewGuid().ToString('N'))
+        Get-ChildItem -Path $DestinationRoot -Filter '*.streamDeckProfile' -File -ErrorAction SilentlyContinue | ForEach-Object {
+            if (-not (Test-Path (Join-Path $SourceBase $_.Name))) {
+                New-Item -Path $keepDir -ItemType Directory -Force | Out-Null
+                Copy-Item $_.FullName $keepDir -Force
+                $preserved += (Join-Path $keepDir $_.Name)
+            }
+        }
         Remove-Item $DestinationRoot -Recurse -Force
     }
 
@@ -98,6 +111,14 @@ function Copy-PluginPackage {
     Get-ChildItem -Path $SourceBase -Filter '*.streamDeckProfile' -File -ErrorAction SilentlyContinue | ForEach-Object {
         Copy-Item $_.FullName $DestinationRoot -Force
     }
+
+    foreach ($f in $preserved) {
+        Copy-Item $f $DestinationRoot -Force
+        Write-Host "Preserved generated profile package $(Split-Path $f -Leaf)"
+    }
+    if ($preserved.Count) {
+        Remove-Item (Split-Path $preserved[0] -Parent) -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $versionFile = Join-Path $ProjectDir 'PluginVersion.h'
@@ -113,6 +134,14 @@ if (-not (Test-Path $srcBase)) { throw "Missing plugin package source folder $sr
 if (-not (Test-Path $builtExe)) { throw "Missing built plugin executable $builtExe" }
 
 $v = Get-PluginVersion -VersionFile $versionFile
+
+# --- 0. Refresh the +XL logo tiles (images\logo) from the app logo ---
+try {
+    & (Join-Path $PSScriptRoot 'make-logo-tiles.ps1') -OutDir (Join-Path $srcBase 'images\logo')
+}
+catch {
+    Write-Warning "Logo tiles not refreshed: $($_.Exception.Message)"
+}
 
 # --- 1. Patch ISS installer script ---
 $iss = Get-Content $issSource -Raw
