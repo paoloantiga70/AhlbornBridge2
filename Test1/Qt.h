@@ -9,6 +9,9 @@
 #define mLOAD_FAVORITE_ORGAN_6 L"Organ", L"Load favorite organ", L"6: "
 #define mLOAD_FAVORITE_ORGAN_7 L"Organ", L"Load favorite organ", L"7: "
 #define mLOAD_FAVORITE_ORGAN_8 L"Organ", L"Load favorite organ", L"8: "
+// Exact MSAA name of the Organ menu item that loads an organ through the
+// "Rank Audio/Memory Options and Routing" dialog.
+#define mLOAD_ORGAN_ADJUSTING_ITEM L"Load organ, adjusting rank audio/memory options/routing ..."
 
 #include <windows.h>
 #include <oleacc.h>
@@ -50,5 +53,7 @@ void DismissMenus(HWND hwnd);
 // Naviga un percorso di menu a profondita' arbitraria
 bool ClickMenuPath(HWND hwndReal, const std::vector<const wchar_t*>& path);
 
-// Apre la finestra "Load organ ..." e seleziona l'organo per nome
-bool LoadOrganByName(HWND hwndReal, const std::wstring& organName);
+// Apre la finestra "Load organ ..." e seleziona l'organo per nome.
+// adjusting = usa "Load organ, adjusting rank audio/memory options/routing ...",
+// cosi' Hauptwerk mostra il dialogo delle opzioni dei rank prima del caricamento.
+bool LoadOrganByName(HWND hwndReal, const std::wstring& organName, bool adjusting = false);

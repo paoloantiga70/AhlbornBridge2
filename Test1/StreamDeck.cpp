@@ -484,6 +484,115 @@ static std::wstring ResolveCurrentLoadedOrganUniqueIdForPersistence()
     return {};
 }
 
+static std::string WideToUtf8Json(const std::wstring& w)
+{
+    if (w.empty())
+        return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(len > 0 ? len : 0, '\0');
+    if (len > 0)
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+    // The plugin's minimal JSON reader stops at the first quote, even if escaped.
+    std::replace(out.begin(), out.end(), '"', '\'');
+    return EscapeJsonString(out);
+}
+
+// 1-based installed index of Options/LastLoadedOrgan, 0 when unknown.
+static int ResolveLastLoadedOrganIndex()
+{
+    std::wstring uid = GetLastLoadedOrgan();
+    if (uid.empty())
+        return 0;
+    std::vector<InstalledOrganInfo> organs = LoadInstalledOrganInfos();
+    for (int i = 0; i < static_cast<int>(organs.size()); ++i)
+        if (organs[i].uniqueOrganId == uid)
+            return i + 1;
+    return 0;
+}
+
+// {"type":"presets","index":N,"current":c,"list":[{"number":n,"name":"..."},...]}
+static std::string BuildPresetsJson(int installedIndex)
+{
+    std::string json = "{\"type\":\"presets\",\"index\":" + std::to_string(installedIndex);
+    std::vector<InstalledOrganInfo> organs = LoadInstalledOrganInfos();
+    if (installedIndex <= 0 || installedIndex > static_cast<int>(organs.size())
+        || organs[installedIndex - 1].uniqueOrganId.empty())
+        return json + ",\"current\":0,\"list\":[]}";
+
+    const std::wstring& uid = organs[installedIndex - 1].uniqueOrganId;
+    std::vector<HauptwerkCachePreset> presets = EnumerateCachePresets(uid);
+    int current = GetCurrentCachePresetNumber(uid);
+    json += ",\"current\":" + std::to_string(current) + ",\"list\":[";
+    bool first = true;
+    for (const auto& p : presets)
+    {
+        if (p.number <= 0)
+            continue;
+        if (!first) json += ",";
+        first = false;
+        json += "{\"number\":" + std::to_string(p.number) + ",\"name\":\"" + WideToUtf8Json(p.name) + "\"}";
+    }
+    json += "]}";
+    return json;
+}
+
+// Stream Deck organ/preset panel: activates the preset (unloading the organ first
+// when it is the one loaded) and then loads the organ.
+static std::atomic<bool> g_presetLoadBusy{ false };
+
+static void SendPresetLoadResult(int index, int preset, bool ok, const std::string& error)
+{
+    PipeSend("{\"type\":\"presetLoad\",\"index\":" + std::to_string(index) +
+             ",\"preset\":" + std::to_string(preset) +
+             ",\"ok\":" + std::string(ok ? "true" : "false") +
+             ",\"error\":\"" + error + "\"}");
+}
+
+static void LoadOrganWithPresetWorker(int index, int preset)
+{
+    std::vector<InstalledOrganInfo> organs = LoadInstalledOrganInfos();
+    std::wstring uid = (index > 0 && index <= static_cast<int>(organs.size()))
+        ? organs[index - 1].uniqueOrganId : std::wstring();
+    int current = uid.empty() ? 0 : GetCurrentCachePresetNumber(uid);
+
+    if (preset > 0 && !uid.empty() && preset != current)
+    {
+        if (g_currentLoadedInstalledOrganIndex.load() == index)
+        {
+            printf("[PipeServer] loadPreset: organ %d is loaded, unloading before switching preset.\n", index);
+            FreezeOrganSwitchStateForFlush();
+            EnqueueUnloadOrgan();
+            for (int i = 0; i < 400 && g_currentLoadedInstalledOrganIndex.load() == index; ++i)
+                Sleep(50);
+            if (g_currentLoadedInstalledOrganIndex.load() == index)
+            {
+                SendPresetLoadResult(index, preset, false, "Unload timed out");
+                return;
+            }
+            // Let Hauptwerk release the cache and Bidule save the profile in use.
+            Sleep(2500);
+        }
+
+        std::wstring err, warning;
+        if (!SwitchToCachePreset(uid, preset, err, warning))
+        {
+            printf("[PipeServer] loadPreset: SwitchToCachePreset(%d) failed: %S\n", preset, err.c_str());
+            SendPresetLoadResult(index, preset, false, "Preset change failed");
+            PipeSend(BuildPresetsJson(index));
+            return;
+        }
+        printf("[PipeServer] loadPreset: preset %02d of organ %d is now in use.\n", preset, index);
+        PipeSend(BuildPresetsJson(index));
+    }
+
+    if (g_currentLoadedInstalledOrganIndex.load() != index)
+    {
+        printf("[PipeServer] loadPreset: loading organ %d.\n", index);
+        EnqueueLoadInstalledOrgan(index);
+    }
+    SendPresetLoadResult(index, preset, true, "");
+}
+
 static std::string BuildStateJson(int loadedIndex)
 {
     bool consoleConnected = (deviceState.load() == DeviceState::Connected);
@@ -519,13 +628,41 @@ static std::string BuildStateJson(int loadedIndex)
            ",\"midiVirtualB\":" + std::string(IsMidiOutputDeviceOpen() ? "true" : "false") +
            ",\"midiDisplayPort\":" + std::to_string(GetDisplayPortBState()) +
            ",\"midiBridgePort\":" + std::to_string(GetBridgeVirtualPortState()) +
+           ",\"lastOrganIndex\":" + std::to_string(ResolveLastLoadedOrganIndex()) +
            ",\"biduleRunning\":" + std::string((IsProcessRunningByName(L"bidule.exe") || IsProcessRunningByName(L"Bidule.exe")) ? "true" : "false") + "}";
 }
 
 static void HandlePipeMessage(const std::string& msg)
 {
     printf("[PipeServer] HandlePipeMessage: %s\n", msg.c_str());
-    if (msg.find("\"getOrgans\"") != std::string::npos)
+    if (msg.find("\"getPresets\"") != std::string::npos)
+    {
+        int idx = JsonExtractInt(msg, "index");
+        PipeSend(BuildPresetsJson(idx));
+    }
+    else if (msg.find("\"loadPreset\"") != std::string::npos)
+    {
+        int idx = JsonExtractInt(msg, "index");
+        int preset = JsonExtractInt(msg, "preset");
+        if (idx < 1 || idx > 127)
+        {
+            printf("[PipeServer] loadPreset REJECTED: index %d out of range\n", idx);
+        }
+        else if (g_isLoadingOrgan.load() || g_presetLoadBusy.exchange(true))
+        {
+            printf("[PipeServer] loadPreset REJECTED: a load is already in progress\n");
+            SendPresetLoadResult(idx, preset, false, "Busy");
+        }
+        else
+        {
+            printf("[PipeServer] loadPreset requested: organ %d preset %d\n", idx, preset);
+            std::thread([idx, preset]() {
+                LoadOrganWithPresetWorker(idx, preset);
+                g_presetLoadBusy.store(false);
+            }).detach();
+        }
+    }
+    else if (msg.find("\"getOrgans\"") != std::string::npos)
     {
         printf("[PipeServer] Client requested organ list\n");
         PipeSend(BuildOrganListJson());
@@ -561,6 +698,12 @@ static void HandlePipeMessage(const std::string& msg)
         {
             printf("[PipeServer] Load organ REJECTED: no index found in message\n");
         }
+    }
+    else if (msg.find("\"cancelLoad\"") != std::string::npos)
+    {
+        bool cancelled = CancelOrganLoad();
+        printf("[PipeServer] Cancel organ load requested -> %s\n", cancelled ? "Cancel pressed" : "no load in progress");
+        PipeSend(std::string("{\"type\":\"ack\",\"command\":\"cancelLoad\",\"ok\":") + (cancelled ? "true" : "false") + "}");
     }
     else if (msg.find("\"unload\"") != std::string::npos)
     {
@@ -687,7 +830,8 @@ static void HandlePipeMessage(const std::string& msg)
         {
             std::wstring waddress(address.begin(), address.end());
             printf("[PipeServer] Bidule OSC float requested: %s = %f\n", address.c_str(), value);
-            SendBiduleOscFloatCommand(waddress, value);
+            if (SendBiduleOscFloatCommand(waddress, value))
+                BiduleGainMemoryNoteSent(address, value);
             PipeSend("{\"type\":\"ack\",\"command\":\"biduleOscFloat\"}");
         }
         else

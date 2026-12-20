@@ -441,6 +441,164 @@ bool FindAndInvokeInPopup(HWND hwndReal, const wchar_t* menuName, const wchar_t*
 }
 
 // ============================================================
+// Invocazione diretta senza aprire il menu.
+// Qt espone via MSAA l'intero albero del menu anche quando e'
+// chiuso (voci con STATE_SYSTEM_INVISIBLE ma stato enabled
+// aggiornato). Invocare la voce finale direttamente evita la
+// comparsa del popup "Organ" a schermo.
+// ============================================================
+enum class DirectMenuResult { Invoked, Disabled, EmptySlot, NotFound };
+
+static IAccessible* FindDirectMenuItem(IAccessible* parent, const wchar_t* itemName,
+    bool prefixMatch, std::wstring* outName)
+{
+    long childCount = 0;
+    parent->get_accChildCount(&childCount);
+    if (childCount <= 0 || childCount > 500)
+        return nullptr;
+
+    std::vector<VARIANT> children(childCount);
+    for (auto& v : children) VariantInit(&v);
+    long obtained = 0;
+    if (FAILED(AccessibleChildren(parent, 0, childCount, children.data(), &obtained)))
+        return nullptr;
+
+    IAccessible* found = nullptr;
+    for (long i = 0; i < obtained; i++)
+    {
+        if (!found && children[i].vt == VT_DISPATCH && children[i].pdispVal)
+        {
+            IAccessible* childAcc = nullptr;
+            children[i].pdispVal->QueryInterface(IID_IAccessible, (void**)&childAcc);
+            if (childAcc)
+            {
+                VARIANT varSelf;
+                varSelf.vt = VT_I4;
+                varSelf.lVal = CHILDID_SELF;
+                VARIANT varRole;
+                VariantInit(&varRole);
+                childAcc->get_accRole(varSelf, &varRole);
+                bool isItem = (varRole.vt == VT_I4 && varRole.lVal == ROLE_SYSTEM_MENUITEM);
+                VariantClear(&varRole);
+
+                BSTR name = nullptr;
+                if (isItem)
+                    childAcc->get_accName(varSelf, &name);
+
+                bool match = false;
+                if (name)
+                {
+                    match = prefixMatch
+                        ? (_wcsnicmp(name, itemName, wcslen(itemName)) == 0)
+                        : (_wcsicmp(name, itemName) == 0);
+                }
+
+                if (match)
+                {
+                    if (outName)
+                        *outName = name;
+                    found = childAcc;
+                }
+                else
+                {
+                    childAcc->Release();
+                }
+                SysFreeString(name);
+            }
+        }
+        VariantClear(&children[i]);
+    }
+    return found;
+}
+
+static DirectMenuResult InvokeMenuPathDirect(HWND hwndReal, const std::vector<const wchar_t*>& path)
+{
+    if (!hwndReal || path.size() < 2)
+        return DirectMenuResult::NotFound;
+
+    IAccessible* pRoot = nullptr;
+    if (FAILED(AccessibleObjectFromWindow(hwndReal, OBJID_CLIENT, IID_IAccessible, (void**)&pRoot)) || !pRoot)
+        return DirectMenuResult::NotFound;
+
+    IAccessible* menuBar = FindChildByRoleAndName(pRoot, ROLE_SYSTEM_MENUBAR, nullptr, 2);
+    pRoot->Release();
+    if (!menuBar)
+        return DirectMenuResult::NotFound;
+
+    IAccessible* current = FindDirectMenuItem(menuBar, path[0], false, nullptr);
+    menuBar->Release();
+    if (!current)
+        return DirectMenuResult::NotFound;
+
+    for (size_t step = 1; step < path.size(); step++)
+    {
+        IAccessible* popup = FindChildByRoleAndName(current, ROLE_SYSTEM_MENUPOPUP, nullptr, 2);
+        current->Release();
+        current = nullptr;
+        if (!popup)
+            return DirectMenuResult::NotFound;
+
+        // Prefix match solo per gli slot dei preferiti ("1: ", "2: ", ...)
+        bool usePrefix = (_wcsicmp(path[step - 1], L"Load favorite organ") == 0);
+        std::wstring actualName;
+        current = FindDirectMenuItem(popup, path[step], usePrefix, &actualName);
+        popup->Release();
+        if (!current)
+            return DirectMenuResult::NotFound;
+
+        if (usePrefix && _wcsicmp(actualName.c_str(), path[step]) == 0)
+        {
+            current->Release();
+            return DirectMenuResult::EmptySlot;
+        }
+    }
+
+    VARIANT varSelf;
+    varSelf.vt = VT_I4;
+    varSelf.lVal = CHILDID_SELF;
+
+    VARIANT varState;
+    VariantInit(&varState);
+    current->get_accState(varSelf, &varState);
+    bool disabled = (varState.vt == VT_I4 && (varState.lVal & STATE_SYSTEM_UNAVAILABLE) != 0);
+    VariantClear(&varState);
+    if (disabled)
+    {
+        current->Release();
+        return DirectMenuResult::Disabled;
+    }
+
+    HRESULT hr = current->accDoDefaultAction(varSelf);
+    current->Release();
+    return SUCCEEDED(hr) ? DirectMenuResult::Invoked : DirectMenuResult::NotFound;
+}
+
+// Ritorna true se il percorso e' stato gestito (invocato, disabilitato o slot vuoto);
+// in tal caso *result contiene l'esito da restituire al chiamante.
+static bool TryInvokeMenuPathDirect(HWND hwndReal, const std::vector<const wchar_t*>& path, bool* result)
+{
+    switch (InvokeMenuPathDirect(hwndReal, path))
+    {
+    case DirectMenuResult::Invoked:
+        std::wcout << L"[Menu] Invocazione diretta (menu chiuso) OK: \"" << path.back() << L"\"\n";
+        *result = true;
+        return true;
+    case DirectMenuResult::Disabled:
+        std::wcout << L"[Menu] Voce \"" << path.back() << L"\" disabilitata, nessuna azione.\n";
+        *result = false;
+        return true;
+    case DirectMenuResult::EmptySlot:
+        std::wcout << L"  -> No organ loaded in this slot\n";
+        SendUnloadOrganMidiMessage();
+        *result = false;
+        return true;
+    default:
+        std::wcout << L"[Menu] Invocazione diretta non riuscita, fallback su apertura menu.\n";
+        return false;
+    }
+}
+
+// ============================================================
 // Naviga: Menu -> Sottomenu -> Voce (2 livelli, versione originale)
 // Es: ClickMenu(hwnd, L"Organ", L"Unload organ")
 // ============================================================
@@ -449,10 +607,17 @@ bool ClickMenu(HWND hwndReal, const wchar_t* menuName, const wchar_t* subItemNam
     if (!g_midiRouterEnabled)
     {
         
-        return false;
+		return false;
 	}
-    
-    IAccessible* pRoot = nullptr;
+
+	if (subItemName != nullptr)
+	{
+		bool directResult = false;
+		if (TryInvokeMenuPathDirect(hwndReal, { menuName, subItemName }, &directResult))
+			return directResult;
+	}
+
+	IAccessible* pRoot = nullptr;
     HRESULT hr = AccessibleObjectFromWindow(
         hwndReal, OBJID_CLIENT, IID_IAccessible, (void**)&pRoot);
     if (FAILED(hr) || !pRoot)
@@ -592,7 +757,14 @@ bool ClickMenuPath(HWND hwndReal, const std::vector<const wchar_t*>& path)
             path.size() > 1 ? path[1] : nullptr);
     }
 
-    // 3+ livelli: naviga l'albero MSAA passo per passo
+    // 3+ livelli: prova prima l'invocazione diretta senza aprire i menu
+    {
+        bool directResult = false;
+        if (TryInvokeMenuPathDirect(hwndReal, path, &directResult))
+            return directResult;
+    }
+
+    // Fallback: naviga l'albero MSAA passo per passo aprendo i menu
     IAccessible* pRoot = nullptr;
     HRESULT hr = AccessibleObjectFromWindow(
         hwndReal, OBJID_CLIENT, IID_IAccessible, (void**)&pRoot);
@@ -778,7 +950,7 @@ static bool FindAndInvokeAccessibleByName(IAccessible* pAcc, const std::wstring&
     return false;
 }
 
-bool LoadOrganByName(HWND hwndReal, const std::wstring& organName)
+bool LoadOrganByName(HWND hwndReal, const std::wstring& organName, bool adjusting)
 {
     if (!g_midiRouterEnabled)
         return false;
@@ -791,29 +963,64 @@ bool LoadOrganByName(HWND hwndReal, const std::wstring& organName)
     }, reinterpret_cast<LPARAM>(&before));
 
     // 2) Apre la finestra tramite il menu "Organ" -> "Load organ ..."
-    std::wcout << L"[LoadOrgan] Apro 'Load organ ...' per \"" << organName << L"\"\n";
-    if (!ClickMenu(hwndReal, L"Organ", L"Load organ ..."))
+    // (o la variante "adjusting", stesso dialogo di scelta dell'organo).
+    const wchar_t* menuItem = adjusting ? mLOAD_ORGAN_ADJUSTING_ITEM : L"Load organ ...";
+    std::wcout << L"[LoadOrgan] Apro '" << menuItem << L"' per \"" << organName << L"\"\n";
+    if (!ClickMenu(hwndReal, L"Organ", menuItem))
     {
-        std::wcout << L"[LoadOrgan] Impossibile aprire 'Load organ ...'\n";
+        std::wcout << L"[LoadOrgan] Impossibile aprire '" << menuItem << L"'\n";
         return false;
     }
 
-    // 3) Attende fino a 3s la comparsa di una nuova finestra top-level visibile
+    // 3) Attende fino a 3s la comparsa di una nuova finestra top-level visibile.
+    // Preferisce la finestra intitolata "Load organ": insieme al dialogo Hauptwerk
+    // puo' mostrare un'altra finestra "Hauptwerk" nello stesso istante.
     HWND hDialog = nullptr;
+    HWND hCandidate = nullptr;
+    int candidateSeenAt = -1;
     for (int i = 0; i < 30 && !hDialog; ++i)
     {
         Sleep(100);
-        struct Search { std::vector<HWND>* before; HWND* result; };
-        Search s{ &before, &hDialog };
+        struct Search { std::vector<HWND>* before; HWND* titled; HWND* other; };
+        HWND titled = nullptr;
+        HWND other = nullptr;
+        Search s{ &before, &titled, &other };
         EnumWindows([](HWND h, LPARAM lp) -> BOOL {
             auto* s = reinterpret_cast<Search*>(lp);
             if (!IsWindowVisible(h)) return TRUE;
             for (HWND bh : *s->before)
                 if (bh == h) return TRUE;
-            *s->result = h;
-            return FALSE;
+            wchar_t title[256] = {};
+            GetWindowTextW(h, title, static_cast<int>(_countof(title)));
+            if (_wcsnicmp(title, L"Load organ", 10) == 0)
+            {
+                *s->titled = h;
+                return FALSE;
+            }
+            if (!*s->other)
+                *s->other = h;
+            return TRUE;
         }, reinterpret_cast<LPARAM>(&s));
+
+        if (titled)
+        {
+            hDialog = titled;
+        }
+        else if (other)
+        {
+            if (!hCandidate)
+            {
+                hCandidate = other;
+                candidateSeenAt = i;
+            }
+            else if (i - candidateSeenAt >= 10 && IsWindowVisible(hCandidate))
+            {
+                hDialog = hCandidate;
+            }
+        }
     }
+    if (!hDialog && hCandidate && IsWindowVisible(hCandidate))
+        hDialog = hCandidate;
 
     if (!hDialog)
     {

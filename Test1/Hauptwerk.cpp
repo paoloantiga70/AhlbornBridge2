@@ -970,6 +970,198 @@ bool SendBiduleOscFloatCommand(const std::wstring& address, float value, unsigne
     return ok;
 }
 
+namespace
+{
+    std::mutex g_gainMemMutex;
+    std::map<std::string, float> g_gainCurrent;   // last known gain per target for the open profile
+    std::map<std::string, float> g_gainRestore;   // remembered gains to re-apply after the profile opened
+    ULONGLONG g_gainArmTick = 0;
+    ULONGLONG g_gainRestoreUntil = 0;             // stale burst echoes are overridden until this tick
+    bool g_gainRestoreSent = false;
+    unsigned g_gainRestoreGen = 0;
+
+    constexpr ULONGLONG kGainRestorePendingMs = 20000;
+    constexpr ULONGLONG kGainRestoreOverrideMs = 2000;
+    constexpr DWORD kGainRestoreFallbackMs = 10000;
+
+    std::wstring GainMemoryIniPath()
+    {
+        return GetSettingsDirPath() + L"\\BiduleProfiles\\GainMemory.ini";
+    }
+
+    std::wstring GainMemorySection(const std::wstring& profilePath)
+    {
+        size_t sep = profilePath.find_last_of(L"\\/");
+        return (sep == std::wstring::npos) ? profilePath : profilePath.substr(sep + 1);
+    }
+
+    bool IsGainTarget(const std::string& target)
+    {
+        return target.rfind("GAIN_", 0) == 0;
+    }
+
+    void SendGainValues(const std::map<std::string, float>& values)
+    {
+        for (const auto& kv : values)
+        {
+            std::wstring address = L"/" + std::wstring(kv.first.begin(), kv.first.end()) + L"/Gain";
+            SendBiduleOscFloatCommand(address, kv.second);
+        }
+    }
+}
+
+void BiduleGainMemoryArmRestore(const std::wstring& profilePath)
+{
+    std::map<std::string, float> values;
+    std::wstring section = profilePath.empty() ? std::wstring() : GainMemorySection(profilePath);
+    if (!section.empty())
+    {
+        std::vector<wchar_t> buf(4096, L'\0');
+        DWORD n = GetPrivateProfileSectionW(section.c_str(), buf.data(), static_cast<DWORD>(buf.size()), GainMemoryIniPath().c_str());
+        for (const wchar_t* p = buf.data(); n > 0 && *p; p += wcslen(p) + 1)
+        {
+            std::wstring line(p);
+            size_t eq = line.find(L'=');
+            if (eq == std::wstring::npos)
+                continue;
+            std::string target;
+            for (size_t i = 0; i < eq; ++i)
+                target.push_back(static_cast<char>(line[i]));
+            if (!IsGainTarget(target))
+                continue;
+            long micro = wcstol(line.c_str() + eq + 1, nullptr, 10);
+            float v = static_cast<float>(micro) / 1000000.0f;
+            if (v >= 0.0f && v <= 1.0f)
+                values[target] = v;
+        }
+    }
+
+    unsigned gen;
+    {
+        std::lock_guard<std::mutex> lock(g_gainMemMutex);
+        g_gainCurrent.clear();
+        g_gainRestore = values;
+        g_gainArmTick = GetTickCount64();
+        g_gainRestoreUntil = 0;
+        g_gainRestoreSent = false;
+        gen = ++g_gainRestoreGen;
+    }
+    if (values.empty())
+        return;
+
+    printf("[GainMem] %zu remembered gain value(s) for '%S' will be re-applied after load.\n", values.size(), section.c_str());
+
+    // Fallback when Bidule does not echo the loaded values.
+    std::thread([gen]()
+    {
+        Sleep(kGainRestoreFallbackMs);
+        std::map<std::string, float> toSend;
+        {
+            std::lock_guard<std::mutex> lock(g_gainMemMutex);
+            if (gen != g_gainRestoreGen || g_gainRestoreSent)
+                return;
+            g_gainRestoreSent = true;
+            g_gainRestoreUntil = GetTickCount64() + kGainRestoreOverrideMs;
+            toSend = g_gainRestore;
+            for (const auto& kv : toSend)
+                g_gainCurrent[kv.first] = kv.second;
+        }
+        printf("[GainMem] No gain echo from Bidule, re-applying remembered gains now.\n");
+        SendGainValues(toSend);
+        for (const auto& kv : toSend)
+            NotifyStreamDeckDspValue(kv.first, "Gain", kv.second);
+    }).detach();
+}
+
+void BiduleGainMemorySave(const std::wstring& profilePath)
+{
+    if (profilePath.empty())
+        return;
+    std::map<std::string, float> current;
+    {
+        std::lock_guard<std::mutex> lock(g_gainMemMutex);
+        current = g_gainCurrent;
+    }
+
+    std::wstring ini = GainMemoryIniPath();
+    if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        // UTF-16LE BOM so the profile APIs keep non-ASCII profile names intact.
+        HANDLE h = CreateFileW(ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            const unsigned char bom[2] = { 0xFF, 0xFE };
+            DWORD written = 0;
+            WriteFile(h, bom, sizeof(bom), &written, nullptr);
+            CloseHandle(h);
+        }
+    }
+
+    std::wstring section = GainMemorySection(profilePath);
+    WritePrivateProfileStringW(section.c_str(), nullptr, nullptr, ini.c_str());
+    for (const auto& kv : current)
+    {
+        std::wstring key(kv.first.begin(), kv.first.end());
+        wchar_t val[32];
+        swprintf_s(val, L"%ld", static_cast<long>(std::lround(kv.second * 1000000.0f)));
+        WritePrivateProfileStringW(section.c_str(), key.c_str(), val, ini.c_str());
+        printf("[GainMem] Saved %s = %.6f (%.1f dB) for '%S'\n", kv.first.c_str(), kv.second, kv.second * 60.0f - 30.0f, section.c_str());
+    }
+}
+
+void BiduleGainMemoryNoteSent(const std::string& oscAddress, float value)
+{
+    // Expected form: /GAIN_xxx/Gain
+    if (oscAddress.size() < 2 || oscAddress[0] != '/')
+        return;
+    size_t slash = oscAddress.find('/', 1);
+    if (slash == std::string::npos || oscAddress.compare(slash + 1, std::string::npos, "Gain") != 0)
+        return;
+    std::string target = oscAddress.substr(1, slash - 1);
+    if (!IsGainTarget(target))
+        return;
+
+    std::lock_guard<std::mutex> lock(g_gainMemMutex);
+    g_gainCurrent[target] = value;
+    ULONGLONG now = GetTickCount64();
+    bool pending = !g_gainRestoreSent && (now - g_gainArmTick) < kGainRestorePendingMs;
+    if (pending || now < g_gainRestoreUntil)
+        g_gainRestore[target] = value;
+}
+
+float BiduleGainMemoryOnEcho(const std::string& target, float value)
+{
+    if (!IsGainTarget(target))
+        return value;
+
+    std::map<std::string, float> toSend;
+    float result = value;
+    {
+        std::lock_guard<std::mutex> lock(g_gainMemMutex);
+        ULONGLONG now = GetTickCount64();
+        if (!g_gainRestore.empty() && !g_gainRestoreSent && (now - g_gainArmTick) < kGainRestorePendingMs)
+        {
+            // First gain echo after the profile opened: Bidule has applied the saved state,
+            // so re-apply the remembered gains on top of it.
+            g_gainRestoreSent = true;
+            g_gainRestoreUntil = now + kGainRestoreOverrideMs;
+            toSend = g_gainRestore;
+            for (const auto& kv : toSend)
+                g_gainCurrent[kv.first] = kv.second;
+        }
+        auto it = g_gainRestore.find(target);
+        if (now < g_gainRestoreUntil && it != g_gainRestore.end())
+            result = it->second;
+        g_gainCurrent[target] = result;
+    }
+    if (!toSend.empty())
+    {
+        printf("[GainMem] Re-applying %zu remembered gain value(s) after profile load.\n", toSend.size());
+        SendGainValues(toSend);
+    }
+    return result;
+}
+
 void CloseBiduleProcess()
 {
     printf("[Bidule] CloseBiduleProcess CALLED.\n");
@@ -1805,7 +1997,7 @@ namespace
             return;
         }
         printf("[OSC] Gain from %s: %.6f (%.1f dB)\n", target.c_str(), msg.floatArg, msg.floatArg * 60.0f - 30.0f);
-        NotifyStreamDeckDspValue(target, "Gain", msg.floatArg);
+        NotifyStreamDeckDspValue(target, "Gain", BiduleGainMemoryOnEcho(target, msg.floatArg));
     }
 
     // /GAIN_xxx/Mode <0|1>  — gain plugin mode (0 = processing, 1 = mute).

@@ -42,6 +42,9 @@ Source: "CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 ; Installa la cartella Icons nella posizione Roaming dell'utente corrente usata dal runtime e dal collegamento
 Source: "Icons\*"; DestDir: "{userappdata}\AhlbornBridge2\Icons"; Flags: ignoreversion recursesubdirs createallsubdirs
 
+; Blocchi MIDI pronti (SysFunctionSwitchInputOutput / SysFunctionCCInputOutput) applicati agli organi al caricamento.
+Source: "Config_patch\*.xml"; DestDir: "{userappdata}\AhlbornBridge2\Config_patch"; Flags: ignoreversion
+
 ; Settings.xml viene distribuito VUOTO (0 byte) in %APPDATA% solo se non esiste gia.
 ; Un file vuoto fa fallire TryReadSettingsXml sul controllo di dimensione, quindi
 ; nessun input MIDI risulta assegnato e al primo avvio parte il wizard di rilevamento

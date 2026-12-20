@@ -18,12 +18,23 @@
 #include <string>
 #include <atomic>
 #include <string>
+#include <mutex>
+#include <vector>
+#include <cmath>
 
 #pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "comctl32.lib")
 
 static NOTIFYICONDATAW g_nid = {};
 static HICON g_trayIcon = nullptr;
+// Serializes access to g_nid / g_trayIcon: the tray icon is updated from several
+// worker threads.
+static std::recursive_mutex g_trayMutex;
+// While the organ loading indicator is shown, normal icon/tooltip updates are only
+// recorded and re-applied when the indicator is cleared.
+static bool g_trayLoadingOverlay = false;
+static std::wstring g_trayStateIconPath;
+static std::wstring g_trayStateTooltip;
 static const wchar_t kSettingsClassName[] = L"AhlbornBridgeSettingsWindow";
 static const wchar_t kLedStripClassName[] = L"AhlbornBridgeMidiLedStrip";
 static const wchar_t kSettingsPageClassName[] = L"AhlbornBridgeSettingsPage";
@@ -2609,6 +2620,7 @@ bool CreateTrayIcon(HINSTANCE hInstance, HWND hWnd)
     g_nid.uCallbackMessage = WM_TRAYICON;
     g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     lstrcpyW(g_nid.szTip, L"AHLBORN 250 SL (OFF)");
+    g_trayStateTooltip = g_nid.szTip;
 
     if (Shell_NotifyIconW(NIM_ADD, &g_nid) == FALSE)
     {
@@ -2657,6 +2669,11 @@ bool UpdateTrayIconFromFile(const wchar_t* iconPath)
         return false;
     }
 
+    std::lock_guard<std::recursive_mutex> lock(g_trayMutex);
+    g_trayStateIconPath = iconPath;
+    if (g_trayLoadingOverlay)
+        return true;
+
     if (!EnsureGdiplusStarted())
     {
         return false;
@@ -2685,6 +2702,235 @@ bool UpdateTrayIconFromFile(const wchar_t* iconPath)
     return Shell_NotifyIconW(NIM_MODIFY, &g_nid) != FALSE;
 }
 
+namespace
+{
+    // Tray icon images decoded once and scaled to the indicator size, so the
+    // indicator can be redrawn several times per second without decoding the
+    // 512 px source PNGs every frame. Never freed on purpose: destroying GDI+
+    // objects during process exit is unsafe.
+    constexpr int kTrayIndicatorSize = 32;
+
+    Gdiplus::Bitmap* GetScaledTrayImage(const wchar_t* path)
+    {
+        struct Entry { std::wstring path; Gdiplus::Bitmap* bmp; };
+        static std::vector<Entry> cache;
+        for (auto& e : cache)
+            if (_wcsicmp(e.path.c_str(), path) == 0)
+                return e.bmp;
+
+        Gdiplus::Bitmap src(path);
+        if (src.GetLastStatus() != Gdiplus::Ok)
+            return nullptr;
+        auto* scaled = new Gdiplus::Bitmap(kTrayIndicatorSize, kTrayIndicatorSize, PixelFormat32bppPARGB);
+        {
+            Gdiplus::Graphics g(scaled);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            g.Clear(Gdiplus::Color(0, 0, 0, 0));
+            g.DrawImage(&src, 0, 0, kTrayIndicatorSize, kTrayIndicatorSize);
+        }
+        cache.push_back({ path, scaled });
+        return scaled;
+    }
+
+    // The red console frame of srcPath recoloured to the "organ loaded" green,
+    // everything else transparent, scaled to the indicator size. Cached and
+    // never freed, like GetScaledTrayImage.
+    Gdiplus::Bitmap* GetGreenFrameImage(const wchar_t* srcPath)
+    {
+        struct Entry { std::wstring path; Gdiplus::Bitmap* bmp; };
+        static std::vector<Entry> cache;
+        for (auto& e : cache)
+            if (_wcsicmp(e.path.c_str(), srcPath) == 0)
+                return e.bmp;
+
+        Gdiplus::Bitmap src(srcPath);
+        if (src.GetLastStatus() != Gdiplus::Ok)
+            return nullptr;
+        const UINT w = src.GetWidth();
+        const UINT h = src.GetHeight();
+        if (w == 0 || h == 0)
+            return nullptr;
+
+        Gdiplus::Bitmap green(w, h, PixelFormat32bppARGB);
+        Gdiplus::Rect rc(0, 0, static_cast<INT>(w), static_cast<INT>(h));
+        Gdiplus::BitmapData in{};
+        Gdiplus::BitmapData out{};
+        if (src.LockBits(&rc, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &in) != Gdiplus::Ok)
+            return nullptr;
+        if (green.LockBits(&rc, Gdiplus::ImageLockModeWrite, PixelFormat32bppARGB, &out) != Gdiplus::Ok)
+        {
+            src.UnlockBits(&in);
+            return nullptr;
+        }
+        // Only reddish pixels near the edges belong to the frame.
+        const UINT band = (w < h ? w : h) / 8;
+        for (UINT y = 0; y < h; ++y)
+        {
+            const DWORD* s = reinterpret_cast<const DWORD*>(
+                static_cast<const BYTE*>(in.Scan0) + static_cast<INT_PTR>(y) * in.Stride);
+            DWORD* d = reinterpret_cast<DWORD*>(
+                static_cast<BYTE*>(out.Scan0) + static_cast<INT_PTR>(y) * out.Stride);
+            for (UINT x = 0; x < w; ++x)
+            {
+                UINT edgeX = x < w - 1 - x ? x : w - 1 - x;
+                UINT edgeY = y < h - 1 - y ? y : h - 1 - y;
+                DWORD px = s[x];
+                DWORD result = 0;
+                const int a = static_cast<int>((px >> 24) & 0xFF);
+                const int r = static_cast<int>((px >> 16) & 0xFF);
+                const int g = static_cast<int>((px >> 8) & 0xFF);
+                const int b = static_cast<int>(px & 0xFF);
+                const int gb = g > b ? g : b;
+                if ((edgeX < band || edgeY < band) && a > 0 && r >= 120 && r - gb >= 80)
+                {
+                    // Swap red and green; the blue lift matches the online "A" green.
+                    const int nb = b > r / 2 ? b : r / 2;
+                    result = (static_cast<DWORD>(a) << 24) | (static_cast<DWORD>(gb) << 16) |
+                             (static_cast<DWORD>(r) << 8) | static_cast<DWORD>(nb);
+                }
+                d[x] = result;
+            }
+        }
+        green.UnlockBits(&out);
+        src.UnlockBits(&in);
+
+        auto* scaled = new Gdiplus::Bitmap(kTrayIndicatorSize, kTrayIndicatorSize, PixelFormat32bppPARGB);
+        {
+            Gdiplus::Graphics g(scaled);
+            g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+            g.Clear(Gdiplus::Color(0, 0, 0, 0));
+            g.DrawImage(&green, 0, 0, kTrayIndicatorSize, kTrayIndicatorSize);
+        }
+        cache.push_back({ srcPath, scaled });
+        return scaled;
+    }
+
+    // Point at distance d along the border of a size x size square, measured
+    // clockwise from the top centre.
+    Gdiplus::PointF FramePoint(float d, float size)
+    {
+        const float perimeter = 4.0f * size;
+        d = std::fmod(d, perimeter);
+        if (d < 0.0f)
+            d += perimeter;
+        const float half = size / 2.0f;
+        if (d < half)
+            return Gdiplus::PointF(half + d, 0.0f);
+        d -= half;
+        if (d < size)
+            return Gdiplus::PointF(size, d);
+        d -= size;
+        if (d < size)
+            return Gdiplus::PointF(size - d, size);
+        d -= size;
+        if (d < size)
+            return Gdiplus::PointF(0.0f, size - d);
+        d -= size;
+        return Gdiplus::PointF(d, 0.0f);
+    }
+
+    // Wedge from the centre covering the border between perimeter distances
+    // from and to (to - from <= perimeter).
+    void AddFrameWedge(Gdiplus::GraphicsPath& path, float from, float to, float size)
+    {
+        const float half = size / 2.0f;
+        std::vector<Gdiplus::PointF> pts;
+        pts.push_back(Gdiplus::PointF(half, half));
+        pts.push_back(FramePoint(from, size));
+        // Corners sit at half + k * size along the perimeter.
+        float corner = half + std::ceil((from - half) / size) * size;
+        if (corner <= from)
+            corner += size;
+        for (; corner < to; corner += size)
+            pts.push_back(FramePoint(corner, size));
+        pts.push_back(FramePoint(to, size));
+        path.AddPolygon(pts.data(), static_cast<INT>(pts.size()));
+    }
+}
+
+bool SetTrayLoadingIndicator(const wchar_t* baseIconPath, const wchar_t* frameIconPath,
+    int fillPercent, int animStep, const wchar_t* tooltip)
+{
+    if (!g_nid.hWnd || !baseIconPath || !frameIconPath)
+        return false;
+
+    std::lock_guard<std::recursive_mutex> lock(g_trayMutex);
+    if (!EnsureGdiplusStarted())
+        return false;
+
+    Gdiplus::Bitmap* base = GetScaledTrayImage(baseIconPath);
+    Gdiplus::Bitmap* greenFrame = GetGreenFrameImage(frameIconPath);
+    if (!base || !greenFrame)
+        return false;
+
+    const int size = kTrayIndicatorSize;
+    const float fsize = static_cast<float>(size);
+    const float perimeter = 4.0f * fsize;
+    Gdiplus::Bitmap frame(size, size, PixelFormat32bppARGB);
+    {
+        Gdiplus::Graphics g(&frame);
+        g.Clear(Gdiplus::Color(0, 0, 0, 0));
+        g.DrawImage(base, 0, 0, size, size);
+
+        float from = 0.0f;
+        float to = 0.0f;
+        if (fillPercent >= 0)
+        {
+            // Determinate: the frame turns green clockwise from the top centre.
+            int pct = fillPercent > 100 ? 100 : fillPercent;
+            to = perimeter * static_cast<float>(pct) / 100.0f;
+        }
+        else
+        {
+            // Indeterminate: a quarter of the frame runs around clockwise,
+            // one lap every 16 steps.
+            from = std::fmod(static_cast<float>(animStep) * fsize / 4.0f, perimeter);
+            to = from + fsize;
+        }
+        if (to > from)
+        {
+            Gdiplus::GraphicsPath path;
+            AddFrameWedge(path, from, to, fsize);
+            Gdiplus::TextureBrush brush(greenFrame, Gdiplus::WrapModeClamp);
+            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            g.FillPath(&brush, &path);
+        }
+    }
+
+    HICON hIcon = nullptr;
+    if (frame.GetHICON(&hIcon) != Gdiplus::Ok || !hIcon)
+        return false;
+
+    if (g_trayIcon)
+        DestroyIcon(g_trayIcon);
+    g_trayIcon = hIcon;
+    g_trayLoadingOverlay = true;
+    g_nid.hIcon = g_trayIcon;
+    g_nid.uFlags |= NIF_ICON;
+    if (tooltip)
+    {
+        wcsncpy_s(g_nid.szTip, tooltip, _TRUNCATE);
+        g_nid.uFlags |= NIF_TIP;
+    }
+    return Shell_NotifyIconW(NIM_MODIFY, &g_nid) != FALSE;
+}
+
+void ClearTrayLoadingIndicator()
+{
+    std::lock_guard<std::recursive_mutex> lock(g_trayMutex);
+    if (!g_trayLoadingOverlay)
+        return;
+    g_trayLoadingOverlay = false;
+    const std::wstring iconPath = g_trayStateIconPath;
+    const std::wstring tooltip = g_trayStateTooltip;
+    if (!iconPath.empty())
+        UpdateTrayIconFromFile(iconPath.c_str());
+    if (!tooltip.empty())
+        UpdateTrayIconTooltip(tooltip.c_str());
+}
+
 void CloseSettingsWindowIfAutoClose()
 {
     if (!g_closeSettingsOnDisconnect.load())
@@ -2706,7 +2952,12 @@ bool UpdateTrayIconTooltip(const wchar_t* tooltip)
         return false;
     }
 
-    lstrcpyW(g_nid.szTip, tooltip);
+    std::lock_guard<std::recursive_mutex> lock(g_trayMutex);
+    g_trayStateTooltip = tooltip;
+    if (g_trayLoadingOverlay)
+        return true;
+
+    wcsncpy_s(g_nid.szTip, tooltip, _TRUNCATE);
     g_nid.uFlags |= NIF_TIP;
     return Shell_NotifyIconW(NIM_MODIFY, &g_nid) != FALSE;
 }
@@ -2806,6 +3057,22 @@ void ShowTrayMenu(HWND hWnd, POINT pt)
 // close Hauptwerk cleanly when the tray application exits.
 void CloseHauptwerkProcess();
 
+// Flips the Active Sensing sender, persists it and keeps the Stream Deck key
+// and an open Settings checkbox in sync (tray menu and Ctrl+Shift+F11).
+static void ToggleActiveSensing(const char* source)
+{
+	bool enabled = !g_activeSensingEnabled.load();
+	SaveActiveSensingEnabled(enabled);
+	NotifyStreamDeckActiveSensingState(enabled);
+	if (g_settingsMidiPageHwnd && IsWindow(g_settingsMidiPageHwnd))
+	{
+		HWND hCheck = GetDlgItem(g_settingsMidiPageHwnd, kActiveSensingCheckId);
+		if (hCheck)
+			SendMessageW(hCheck, BM_SETCHECK, enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+	}
+	printf("[ActiveSensing] %s (%s).\n", enabled ? "ENABLED" : "DISABLED", source);
+}
+
 // Unified window procedure for the hidden tray window. It handles tray
 // icon clicks, settings/exit commands and graceful shutdown of
 // MIDI/Hauptwerk resources.
@@ -2884,12 +3151,8 @@ LRESULT CALLBACK TrayIconWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
 			return 0;
 		}
 		case ID_TRAY_TOGGLE_ACTIVE_SENSING:
-		{
-			bool enabled = !g_activeSensingEnabled.load();
-			g_activeSensingEnabled = enabled;
-			SaveActiveSensingEnabled(enabled);
+			ToggleActiveSensing("tray menu");
 			return 0;
-		}
 		case ID_TRAY_TOGGLE_BIDULE:
 		{
 			ToggleBiduleWindowVisibility();
@@ -2959,10 +3222,15 @@ LRESULT CALLBACK TrayIconWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
 			}
 			printf("Console cleared (Ctrl+Shift+F12).\n");
 		}
+		else if (wParam == 2) // kHotkeyIdToggleActiveSensing
+		{
+			ToggleActiveSensing("Ctrl+Shift+F11");
+		}
 		return 0;
 
 	case WM_DESTROY:
 		UnregisterHotKey(hWnd, 1);
+		UnregisterHotKey(hWnd, 2);
 		// Gracefully stop background MIDI processing and close Hauptwerk
 		// before exiting.
 		running = false;

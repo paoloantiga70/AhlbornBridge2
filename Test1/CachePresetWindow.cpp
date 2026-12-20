@@ -1,10 +1,14 @@
 // CachePresetWindow.cpp
 // Hauptwerk organ cache preset manager.
-// Cache files are several GB, so presets are created by RENAMING the active
-// cache file (OrganIDnnnnnn.Cache_Hauptwerk_hbb) to a numbered preset name
-// (OrganIDnnnnnn.PresetNN.Cache_Hauptwerk_hbb). Restoring swaps the files back.
-// When the targeted organ is currently loaded, the window asks for confirmation,
-// then automatically unloads it (and reloads it after a restore).
+// A preset is the cache (OrganIDnnnnnn.Cache_Hauptwerk_hbb) + the organ settings
+// (OrganIDnnnnnnConfig.OrganConfig_Hauptwerk_xml) + the Bidule profile
+// "<organ name> (PresetNN).bidule". The preset in use owns the unsuffixed files;
+// the others are parked as ".PresetNN". New presets are created automatically
+// when the user accepts Hauptwerk's "Rank Audio/Memory Options and Routing"
+// dialog (see RankPresetSessionThread in Midi.cpp). Loading a preset swaps the
+// files (renames only: caches are several GB). When the targeted organ is
+// loaded, the window asks for confirmation, unloads it and reloads it after.
+
 
 #include "CachePresetWindow.h"
 #include "Xml.h"
@@ -23,7 +27,6 @@ enum
 {
 	IDC_ORGAN_COMBO = 3101,
 	IDC_PRESET_LIST = 3102,
-	IDC_BTN_SAVE    = 3103,
 	IDC_BTN_LOAD    = 3104,
 	IDC_BTN_RENAME  = 3105,
 	IDC_BTN_DELETE  = 3106,
@@ -185,53 +188,65 @@ static void RefreshPresetList()
 		return;
 
 	const std::wstring& uid = g_organs[organSel].uniqueOrganId;
-	bool activeExists = false;
-	std::vector<HauptwerkCachePreset> presets = EnumerateCachePresets(uid, activeExists);
+	std::vector<HauptwerkCachePreset> presets = EnumerateCachePresets(uid);
 
 	int row = 0;
-
-	// First row: the active cache (the unsuffixed file the organ actually uses).
-	// It is NOT a preset, so it carries lParam = 0 and cannot be loaded/renamed/deleted.
-	if (activeExists)
-	{
-		std::wstring activeLabel = L"\u25CF Active cache";
-		LVITEMW aitem = {};
-		aitem.mask = LVIF_TEXT | LVIF_PARAM;
-		aitem.iItem = row;
-		aitem.lParam = 0;
-		aitem.pszText = const_cast<LPWSTR>(activeLabel.c_str());
-		ListView_InsertItem(g_presetList, &aitem);
-		std::wstring activeName = GetActiveCacheName(uid);
-		if (activeName.empty())
-			activeName = L"(currently used by the organ)";
-		else
-			activeName += L" (currently used by the organ)";
-		ListView_SetItemText(g_presetList, row, 1, const_cast<LPWSTR>(activeName.c_str()));
-		ListView_SetItemText(g_presetList, row, 2, const_cast<LPWSTR>(L"\u2013"));
-		++row;
-	}
-
+	int current = 0;
 	for (const auto& preset : presets)
 	{
-		std::wstring numStr = std::to_wstring(preset.number);
+		wchar_t numBuf[16] = {};
+		swprintf(numBuf, _countof(numBuf), preset.isCurrent ? L"\u25CF %02d" : L"%02d", preset.number);
+		if (preset.isCurrent)
+			current = preset.number;
+
 		LVITEMW item = {};
 		item.mask = LVIF_TEXT | LVIF_PARAM;
 		item.iItem = row;
 		item.lParam = preset.number;
-		item.pszText = const_cast<LPWSTR>(numStr.c_str());
+		item.pszText = numBuf;
 		ListView_InsertItem(g_presetList, &item);
+
 		std::wstring displayName = preset.name.empty() ? L"(no name \u2013 use Rename)" : preset.name;
+		if (preset.isCurrent)
+			displayName += L" (in use)";
+
+		std::wstring files;
+		auto addFile = [&files](const wchar_t* label)
+		{
+			if (!files.empty())
+				files += L", ";
+			files += label;
+		};
+		if (preset.hasCache)
+			addFile(L"Cache");
+		if (preset.hasConfig)
+			addFile(L"Settings");
+		if (preset.hasBiduleProfile)
+			addFile(L"Bidule");
+		if (files.empty())
+			files = preset.isCurrent ? L"(created on next load)" : L"\u2013";
+
 		std::wstring displayDate = preset.date.empty() ? L"\u2013" : preset.date;
 		ListView_SetItemText(g_presetList, row, 1, const_cast<LPWSTR>(displayName.c_str()));
-		ListView_SetItemText(g_presetList, row, 2, const_cast<LPWSTR>(displayDate.c_str()));
+		ListView_SetItemText(g_presetList, row, 2, const_cast<LPWSTR>(files.c_str()));
+		ListView_SetItemText(g_presetList, row, 3, const_cast<LPWSTR>(displayDate.c_str()));
 		++row;
 	}
 
-	std::wstring status = activeExists
-		? L"Active cache present. "
-		: L"No active cache (will be generated on next load). ";
+	std::wstring status;
+	if (current > 0)
+	{
+		wchar_t buf[64] = {};
+		swprintf(buf, _countof(buf), L"Preset %02d in use. ", current);
+		status = buf;
+	}
 	status += std::to_wstring(presets.size()) + L" preset(s).";
 	SetStatus(status);
+}
+
+static bool IsCurrentPreset(const std::wstring& uid, int presetNumber)
+{
+	return GetCurrentCachePresetNumber(uid) == presetNumber;
 }
 
 // Returns true if the given organ (by installed index, 1-based) is the one
@@ -275,35 +290,20 @@ static bool EnsureOrganUnloaded(int installedIndex1Based, const wchar_t* actionD
 		SetStatus(L"Timed out waiting for the organ to unload.");
 		return false;
 	}
+
+	// Give Hauptwerk time to release the cache file and Bidule time to save the
+	// profile of the preset in use.
+	for (int i = 0; i < 50; ++i)
+	{
+		MSG m;
+		while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE))
+		{
+			TranslateMessage(&m);
+			DispatchMessageW(&m);
+		}
+		Sleep(50);
+	}
 	return true;
-}
-
-static void DoSavePreset()
-{
-	int organSel = SelectedOrganIndex();
-	if (organSel < 0 || organSel >= static_cast<int>(g_organs.size()))
-		return;
-	const std::wstring& uid = g_organs[organSel].uniqueOrganId;
-
-	if (!EnsureOrganUnloaded(organSel + 1, L"Saving a preset will archive the current active cache."))
-		return;
-
-	std::wstring name = L"Preset " + std::to_wstring(FindNextFreeCachePresetNumber(uid));
-	if (!PromptForName(g_cacheHwnd, L"Enter a descriptive name for this preset:", name))
-		return;
-
-	int number = 0;
-	std::wstring err;
-	if (SaveActiveCacheAsPreset(uid, name, number, err))
-	{
-		SetStatus(L"Saved as Preset" + std::to_wstring(number) + L".");
-		RefreshPresetList();
-	}
-	else
-	{
-		MessageBoxW(g_cacheHwnd, err.c_str(), L"Save preset failed", MB_ICONWARNING | MB_OK);
-		SetStatus(L"Save failed: " + err);
-	}
 }
 
 static void DoLoadPreset()
@@ -314,27 +314,36 @@ static void DoLoadPreset()
 	int presetNumber = SelectedPresetNumber();
 	if (presetNumber <= 0)
 	{
-		SetStatus(L"Select a preset to load (not the active cache).");
+		SetStatus(L"Select a preset to load.");
 		return;
 	}
-	const std::wstring& uid = g_organs[organSel].uniqueOrganId;
+	const std::wstring uid = g_organs[organSel].uniqueOrganId;
+	if (IsCurrentPreset(uid, presetNumber))
+	{
+		SetStatus(L"This preset is already in use.");
+		return;
+	}
 
 	bool wasLoaded = IsOrganCurrentlyLoaded(organSel + 1);
 	if (!EnsureOrganUnloaded(organSel + 1,
-			L"Loading a preset will archive the current active cache and promote the selected preset."))
+			L"Loading a preset swaps the cache, the organ settings and the Bidule profile."))
 		return;
 
 	std::wstring err;
-	bool biduleProfileRestored = false;
-	if (RestoreCachePreset(uid, presetNumber, err, biduleProfileRestored))
+	std::wstring warning;
+	if (SwitchToCachePreset(uid, presetNumber, err, warning))
 	{
-		SetStatus(L"Preset restored as the active cache.");
+		wchar_t buf[64] = {};
+		swprintf(buf, _countof(buf), L"Preset %02d is now in use.", presetNumber);
+		SetStatus(buf);
 		RefreshPresetList();
+		if (!warning.empty())
+			MessageBoxW(g_cacheHwnd, warning.c_str(), L"Load preset", MB_ICONINFORMATION | MB_OK);
 		if (wasLoaded)
 		{
-			// If the preset has no associated Bidule profile, the reload below will
-			// fall back to Default.bidule and show the usual tray balloon prompt.
-			SetStatus(L"Preset restored. Reloading organ...");
+			// Without a Bidule profile for this preset, the reload falls back to
+			// Default.bidule; the profile is saved as "(PresetNN)" at unload.
+			SetStatus(L"Preset loaded. Reloading organ...");
 			EnqueueLoadInstalledOrgan(organSel + 1);
 		}
 	}
@@ -353,14 +362,13 @@ static void DoRenamePreset()
 	int presetNumber = SelectedPresetNumber();
 	if (presetNumber <= 0)
 	{
-		SetStatus(L"Select a preset to rename (not the active cache).");
+		SetStatus(L"Select a preset to rename.");
 		return;
 	}
 	const std::wstring& uid = g_organs[organSel].uniqueOrganId;
 
-	bool activeExists = false;
 	std::wstring current;
-	for (const auto& p : EnumerateCachePresets(uid, activeExists))
+	for (const auto& p : EnumerateCachePresets(uid))
 		if (p.number == presetNumber) { current = p.name; break; }
 
 	if (!PromptForName(g_cacheHwnd, L"Enter a new name for this preset:", current))
@@ -379,13 +387,21 @@ static void DoDeletePreset()
 	int presetNumber = SelectedPresetNumber();
 	if (presetNumber <= 0)
 	{
-		SetStatus(L"Select a preset to delete (not the active cache).");
+		SetStatus(L"Select a preset to delete.");
 		return;
 	}
 	const std::wstring& uid = g_organs[organSel].uniqueOrganId;
+	if (IsCurrentPreset(uid, presetNumber))
+	{
+		MessageBoxW(g_cacheHwnd,
+			L"The preset in use cannot be deleted.\n\nLoad another preset first.",
+			L"Delete preset", MB_ICONINFORMATION | MB_OK);
+		return;
+	}
 
 	if (MessageBoxW(g_cacheHwnd,
-			L"Delete the selected preset cache file permanently?\n\nThis cannot be undone.",
+			L"Delete the selected preset permanently?\n\n"
+			L"Its cache, organ settings and Bidule profile files will be deleted. This cannot be undone.",
 			L"Delete preset", MB_ICONWARNING | MB_YESNO) != IDYES)
 		return;
 
@@ -442,13 +458,12 @@ static LRESULT CALLBACK CachePresetWndProc(HWND hWnd, UINT msg, WPARAM wParam, L
 
 		LVCOLUMNW col = {};
 		col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-		col.pszText = const_cast<LPWSTR>(L"#");    col.cx = 40;  ListView_InsertColumn(g_presetList, 0, &col);
-		col.pszText = const_cast<LPWSTR>(L"Name"); col.cx = 250; ListView_InsertColumn(g_presetList, 1, &col);
-		col.pszText = const_cast<LPWSTR>(L"Date"); col.cx = 130; ListView_InsertColumn(g_presetList, 2, &col);
+		col.pszText = const_cast<LPWSTR>(L"#");     col.cx = 46;  ListView_InsertColumn(g_presetList, 0, &col);
+		col.pszText = const_cast<LPWSTR>(L"Name");  col.cx = 150; ListView_InsertColumn(g_presetList, 1, &col);
+		col.pszText = const_cast<LPWSTR>(L"Files"); col.cx = 120; ListView_InsertColumn(g_presetList, 2, &col);
+		col.pszText = const_cast<LPWSTR>(L"Date");  col.cx = 110; ListView_InsertColumn(g_presetList, 3, &col);
 
 		int bx = 456, bw = 130, bh = 26, by = 44, gap = 8;
-		CreateWindowW(L"BUTTON", L"Save preset", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-			bx, by, bw, bh, hWnd, (HMENU)IDC_BTN_SAVE, nullptr, nullptr); by += bh + gap;
 		CreateWindowW(L"BUTTON", L"Load preset", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
 			bx, by, bw, bh, hWnd, (HMENU)IDC_BTN_LOAD, nullptr, nullptr); by += bh + gap;
 		CreateWindowW(L"BUTTON", L"Rename", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
@@ -474,7 +489,6 @@ static LRESULT CALLBACK CachePresetWndProc(HWND hWnd, UINT msg, WPARAM wParam, L
 			if (HIWORD(wParam) == CBN_SELCHANGE)
 				RefreshPresetList();
 			return 0;
-		case IDC_BTN_SAVE:    DoSavePreset();   return 0;
 		case IDC_BTN_LOAD:    DoLoadPreset();   return 0;
 		case IDC_BTN_RENAME:  DoRenamePreset(); return 0;
 		case IDC_BTN_DELETE:  DoDeletePreset(); return 0;

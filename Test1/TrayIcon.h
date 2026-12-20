@@ -41,6 +41,15 @@ void UpdateBiduleLaunchSplashProgress(int percent);
 void CloseBiduleLaunchSplash();
 bool UpdateTrayIconFromFile(const wchar_t* iconPath);
 bool UpdateTrayIconTooltip(const wchar_t* tooltip);
+// Organ loading indicator: draws baseIconPath with the red frame of
+// frameIconPath recoloured green along the border, clockwise from the top
+// centre, by fillPercent (0..100), or a green segment running around the frame
+// when fillPercent < 0 (animStep advances it). While shown,
+// UpdateTrayIconFromFile / UpdateTrayIconTooltip only record the state, which
+// ClearTrayLoadingIndicator restores.
+bool SetTrayLoadingIndicator(const wchar_t* baseIconPath, const wchar_t* frameIconPath,
+    int fillPercent, int animStep, const wchar_t* tooltip);
+void ClearTrayLoadingIndicator();
 void ShowTrayBalloon(const wchar_t* title, const wchar_t* message, DWORD infoFlags = 1 /* NIIF_INFO */);
 void CloseSettingsWindowIfAutoClose();
 void NotifyOrganInfoTitleChanged();

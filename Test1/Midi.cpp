@@ -5,6 +5,7 @@
 #include "Hauptwerk.h"
 #include "Qt.h"
 #include "Midi2Endpoint.h"
+#include "PresetOverlay.h"
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -135,17 +136,8 @@ std::atomic<bool> g_streamDeckBiduleSplashActive{ false };
 std::atomic<TrayIconImageStatus> g_trayIconImageStatus{ TrayIconImageStatus::Disabled };
 std::wstring g_hauptwerkOrganTitle;
 std::atomic<bool> g_autoDetectMidiSettingsActive{ false };
-// True while Hauptwerk's "Rank Audio/Memory Options and Routing" dialog is open.
-// Used to detect the moment before Hauptwerk overwrites the active cache so the
-// current cache can be preserved as a preset first.
+// True while Hauptwerk's "Rank Audio/Memory Options and Routing" dialog is visible.
 std::atomic<bool> g_rankOptionsDialogActive{ false };
-// Set when the rank-options dialog is seen: the next organ load is a cache rebuild.
-// The organ is not known yet at dialog time; it is resolved when the "Loading
-// organ" window appears and its title is extracted, which is when the active cache
-// is preserved. The tick is used to expire a stale pending flag if the user
-// cancels the dialog (no load follows).
-std::atomic<bool> g_rankCacheRebuildPending{ false };
-std::atomic<DWORD> g_rankCacheRebuildTick{ 0 };
 // Updated in MidiInProc; read by RefreshInternalBridgePortLeds for the activity LED.
 static std::atomic<DWORD> g_hwVirtualBLastMsgTick{ 0 };
 
@@ -663,10 +655,56 @@ namespace
     DeferredCmdQueue g_deferredCmdQueue;
     HANDLE g_deferredCmdWorkerThread = nullptr;
     std::atomic<int> g_pendingInstalledOrganIndex{ 0 };
+    // Set with g_pendingInstalledOrganIndex: load via the "Load organ, adjusting
+    // rank audio/memory options/routing ..." menu item (rank options dialog shown).
+    std::atomic<bool> g_pendingInstalledOrganAdjusting{ false };
+    // Tick of the last time the Organ menu closed with the adjusting item
+    // highlighted (user pick, or dismissal: confirmed only if a "Load organ"
+    // dialog follows). Set by HauptwerkMenuWinEventProc, consumed by
+    // OrganLoadingWatchThread. 0 = none.
+    std::atomic<ULONGLONG> g_adjustMenuPickTick{ 0 };
+    // Tick at which the bridge itself invoked the adjusting item. 0 = none.
+    std::atomic<ULONGLONG> g_adjustBridgeInvokeTick{ 0 };
 
     // Forward declarations needed by DeferredCmdWorkerThread
     std::wstring GetInstalledOrganUniqueId(int installedOrganIndex);
     std::wstring BuildBiduleProfilePathForOrgan(int installedOrganIndex);
+
+    // Until this tick, windows titled "Hauptwerk" shown while the main window is
+    // hidden are parked without inspecting their content: during an unload the
+    // Hauptwerk GUI thread is busy and MSAA queries would block until it is done.
+    std::atomic<ULONGLONG> g_hwUnloadParkUntil{ 0 };
+
+    // When Hauptwerk is hidden whenever no organ is loaded, hide it already before
+    // a bridge-initiated unload (it would be hidden anyway once the unload is
+    // complete), so the transient "Please wait..." window is parked off-screen by
+    // HauptwerkDialogHideThread. Returns true when the window was hidden here.
+    static bool HideHauptwerkBeforeUnload()
+    {
+        HWND hwMain = g_hauptwerkMainWindow.load();
+        if (!hwMain || !IsWindow(hwMain))
+            return false;
+        bool hiddenHere = false;
+        if (g_hauptwerkHideWhenNoOrgan.load() && IsWindowVisible(hwMain))
+        {
+            printf("[Hauptwerk] Unloading organ: hiding main window before unload.\n");
+            ShowWindow(hwMain, SW_HIDE);
+            hiddenHere = true;
+        }
+        if (!IsWindowVisible(hwMain))
+            g_hwUnloadParkUntil.store(GetTickCount64() + 15000);
+        return hiddenHere;
+    }
+
+    static void RestoreHauptwerkAfterFailedUnload(bool hiddenHere)
+    {
+        HWND hwMain = g_hauptwerkMainWindow.load();
+        if (!hiddenHere || !hwMain || !IsWindow(hwMain))
+            return;
+        g_hwUnloadParkUntil.store(0);
+        printf("[Hauptwerk] Unload not triggered: restoring main window.\n");
+        ShowWindow(hwMain, SW_SHOWNOACTIVATE);
+    }
 
     DWORD WINAPI DeferredCmdWorkerThread(LPVOID)
     {
@@ -683,15 +721,21 @@ namespace
 				case DeferredCmd::LoadFavoriteOrgan0:
 					printf("[Deferred] Unload organ ...\n");
 					CloseBiduleIfConfigured();
-					if (!ClickMenu(g_hauptwerkMainWindow,  mUNLOAD_ORGAN ))
 					{
-						printf("Bridge is unchecked!!..\n");
+						bool hiddenHere = HideHauptwerkBeforeUnload();
+						if (!ClickMenu(g_hauptwerkMainWindow,  mUNLOAD_ORGAN ))
+						{
+							printf("Bridge is unchecked!!..\n");
+							RestoreHauptwerkAfterFailedUnload(hiddenHere);
+						}
 					}
 					break;
 				case DeferredCmd::LoadInstalledOrgan:
 					{
 						int idx = g_pendingInstalledOrganIndex.load();
-						printf("[Deferred] LoadInstalledOrgan %d — loading via GUI automation\n", idx);
+						bool adjusting = g_pendingInstalledOrganAdjusting.exchange(false);
+						printf("[Deferred] LoadInstalledOrgan %d%s — loading via GUI automation\n", idx,
+							adjusting ? " (adjusting rank options)" : "");
 							g_streamDeckLoadingInstalledOrganIndex.store(idx);
 							g_streamDeckLoadingProgress.store(0);
 							NotifyStreamDeckOrganState(g_currentLoadedInstalledOrganIndex.load());
@@ -723,6 +767,7 @@ namespace
 										size_t sep = savePath.find_last_of(L"\\/");
 										std::wstring profileName = (sep == std::wstring::npos) ? savePath : savePath.substr(sep + 1);
 										SaveInstalledOrganBiduleProfile(GetInstalledOrganUniqueId(prevIdx), profileName);
+										BiduleGainMemorySave(savePath);
 
 										// Wait until Bidule has actually written the file before unloading.
 										bool saved = false;
@@ -741,8 +786,12 @@ namespace
 												}
 											}
 										}
-											ClickMenu(g_hauptwerkMainWindow, mUNLOAD_ORGAN);
-							// Wait up to 10 s for the organ to be unloaded (watch thread sets index to 0)
+														{
+															bool hiddenHere = HideHauptwerkBeforeUnload();
+															if (!ClickMenu(g_hauptwerkMainWindow, mUNLOAD_ORGAN))
+																RestoreHauptwerkAfterFailedUnload(hiddenHere);
+														}
+											// Wait up to 10 s for the organ to be unloaded (watch thread sets index to 0)
 							for (int w = 0; w < 100 && g_currentLoadedInstalledOrganIndex.load() > 0; ++w)
 								Sleep(100);
 							if (g_currentLoadedInstalledOrganIndex.load() > 0)
@@ -852,7 +901,7 @@ namespace
 							// Ensure SwitchInputOutput nodes are patched with the default MIDI output if needed
 							EnsureOrganSwitchOutputDevices(organInfo.uniqueOrganId);
 
-							// Ensure SysFunctionSwitchInputOutput combination nodes are configured
+							// Apply the Config_patch SysFunction MIDI blocks (or the built-in combination nodes)
 							EnsureOrganSysFunctionSwitchInputs(organInfo.uniqueOrganId);
 						}
 						else
@@ -861,7 +910,9 @@ namespace
 								idx, organInfos.size());
 						}
 
-							if (!LoadOrganByName(g_hauptwerkMainWindow, name))
+							if (adjusting)
+								g_adjustBridgeInvokeTick.store(GetTickCount64());
+							if (!LoadOrganByName(g_hauptwerkMainWindow, name, adjusting))
 							{
 								printf("Bridge is unchecked!!..\n");
 							}
@@ -971,11 +1022,15 @@ namespace
     std::atomic<bool> g_trayFlashActive{ false };
     std::atomic<bool> g_trayFlashFromFe{ false };
     std::atomic<bool> g_pendingOrganLoad{ false };
+    // Incremented on every organ load request (console, Stream Deck, reroute), so
+    // the loading watcher can tell a plain Cancel from a cancel caused by a new load.
+    std::atomic<unsigned> g_organLoadRequestSeq{ 0 };
     std::atomic<bool> g_organLoadCancelled{ false };
     std::atomic<int> g_pendingManualRerouteInstalledOrganIndex{ 0 };
     HANDLE g_trayFlashThread = nullptr;
     HANDLE g_hauptwerkTitleMonitorThread = nullptr;
     HANDLE g_organLoadingWatchThread = nullptr;
+    HANDLE g_hauptwerkDialogHideThread = nullptr;
     HANDLE g_streamDeckMonitorThread = nullptr;
 
     TimePoint g_hauptwerkKeyLastPressTime{};
@@ -1135,9 +1190,11 @@ namespace
         return {};
     }
 
-    void CloseBiduleIfConfigured()
+    // ignoreRerouteGuard: the organ was unloaded by Hauptwerk itself (e.g. a load
+    // started from its menus while an organ was loaded), so the profile must be
+    // saved even if the load watcher has meanwhile marked that load for reroute.
+    void CloseBiduleForOrgan(int loadedInstalledOrganIndex, bool ignoreRerouteGuard)
     {
-        int loadedInstalledOrganIndex = g_currentLoadedInstalledOrganIndex.load();
         if (loadedInstalledOrganIndex <= 0)
             return;
 
@@ -1160,7 +1217,7 @@ namespace
         // requeued through the deferred preload). In that case the organ is being
         // reloaded immediately, so saving the Bidule profile and switching to
         // Empty.bidule would overwrite the organ profile and mute audio spuriously.
-        if (g_pendingManualRerouteInstalledOrganIndex.load() != 0 || g_pendingOrganLoad.load())
+        if ((!ignoreRerouteGuard && g_pendingManualRerouteInstalledOrganIndex.load() != 0) || g_pendingOrganLoad.load())
         {
             printf("[Bidule] save-on-unload skipped: organ load reroute/requeue in progress.\n");
             return;
@@ -1179,17 +1236,20 @@ namespace
         std::wstring savePath = BuildBiduleProfilePathForOrgan(loadedInstalledOrganIndex);
         if (savePath.empty())
         {
-            // No profile assigned yet: generate a default path from the organ name so the
-            // current Bidule state can be saved and associated for future loads.
+            // No profile assigned yet: save the current Bidule state as the profile of
+            // the cache preset in use ("<organ name> (PresetNN).bidule") and associate it.
             std::vector<InstalledOrganInfo> organs = LoadInstalledOrganInfos();
             if (loadedInstalledOrganIndex <= static_cast<int>(organs.size()))
             {
                 const auto& organ = organs[loadedInstalledOrganIndex - 1];
-                if (!organ.name.empty())
+                std::wstring fileName = BuildCurrentPresetBiduleProfileFileName(organ.uniqueOrganId);
+                if (fileName.empty() && !organ.name.empty())
+                    fileName = organ.name + L".bidule";
+                if (!fileName.empty())
                 {
                     wchar_t appData[MAX_PATH] = {};
                     if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData)))
-                        savePath = std::wstring(appData) + L"\\AhlbornBridge2\\BiduleProfiles\\" + organ.name + L".bidule";
+                        savePath = std::wstring(appData) + L"\\AhlbornBridge2\\BiduleProfiles\\" + fileName;
                 }
             }
         }
@@ -1213,6 +1273,7 @@ namespace
                 size_t sep = savePath.find_last_of(L"\\/");
                 std::wstring profileName = (sep == std::wstring::npos) ? savePath : savePath.substr(sep + 1);
                 SaveInstalledOrganBiduleProfile(GetInstalledOrganUniqueId(loadedInstalledOrganIndex), profileName);
+                BiduleGainMemorySave(savePath);
 
                 // Wait (poll) until Bidule has actually written the file before we load
                 // Empty.bidule. Otherwise the /open can be processed first and Bidule
@@ -1251,6 +1312,11 @@ namespace
             g_biduleEmptyLoaded.store(true);
             Sleep(200);
         }
+    }
+
+    void CloseBiduleIfConfigured()
+    {
+        CloseBiduleForOrgan(g_currentLoadedInstalledOrganIndex.load(), false);
     }
 
     // Choose the appropriate standby icon based on the current device state.
@@ -1345,69 +1411,528 @@ namespace
         return 0;
     }
 
-    // Preserve the active Hauptwerk cache of the given organ (identified by its
-    // window title) as the next free preset, before Hauptwerk finishes rebuilding
-    // and overwrites it. Called when the "Loading organ" window appears after the
-    // user confirmed the "Rank Audio/Memory Options and Routing" dialog, i.e. when
-    // the organ is finally known. The rename is instantaneous (no multi-GB copy).
-    void PreserveActiveCacheForOrganTitle(const std::wstring& organTitle)
+    // Organ loading feedback on the tray icon, so a load started from the Stream
+    // Deck (or the console) is visible on the monitor too. From the load request
+    // until the organ is online the icon shows the standby "A" turning into the
+    // online "A": a band sweeping up while the load is being prepared (previous
+    // organ unload, Hauptwerk (re)start, organ selection), then a bottom-up fill
+    // following Hauptwerk's loading percentage. The tooltip shows the organ name
+    // and percentage. Normal tray updates keep running underneath and are
+    // restored when the indicator ends.
+    constexpr ULONGLONG kTrayLoadIndicatorMaxPendingMs = 180000;
+    HANDLE g_trayLoadIndicatorThread = nullptr;
+
+    DWORD WINAPI TrayLoadIndicatorThread(LPVOID)
     {
-        std::wstring uid;
-        if (!organTitle.empty())
+        // Started lazily by the first load request, which has already bumped the
+        // sequence: treat the current value as a new request.
+        bool firstPass = true;
+        unsigned lastSeq = 0;
+        ULONGLONG requestTick = 0;
+        bool shown = false;
+        int step = 0;
+        int tick = 0;
+        bool sawLoading = false;
+        int lastPct = -2;
+        std::wstring lastBase;
+        std::wstring lastTip;
+        int nameIdx = -1;
+        std::wstring organName;
+        std::wstring fallbackTitle;
+        while (running)
         {
-            std::vector<InstalledOrganInfo> organs = LoadInstalledOrganInfos();
-            const std::wstring trimmedTitle = TrimOrganName(organTitle);
-            for (const auto& organ : organs)
+            Sleep(100);
+            ++tick;
+            ULONGLONG now = GetTickCount64();
+            unsigned seq = g_organLoadRequestSeq.load();
+            if (firstPass || seq != lastSeq)
             {
-                if ((!organ.name.empty() && _wcsicmp(TrimOrganName(organ.name).c_str(), trimmedTitle.c_str()) == 0) ||
-                    (!organ.displayName.empty() && _wcsicmp(TrimOrganName(organ.displayName).c_str(), trimmedTitle.c_str()) == 0))
+                firstPass = false;
+                lastSeq = seq;
+                requestTick = now;
+                sawLoading = false;
+            }
+
+            bool loadingWnd = g_isLoadingOrgan.load();
+            bool pending = g_pendingOrganLoad.load() && requestTick != 0 &&
+                           now - requestTick < kTrayLoadIndicatorMaxPendingMs;
+            // The "starting Hauptwerk" flash has priority while it runs.
+            bool active = (loadingWnd || pending) && !g_trayFlashActive.load();
+            if (!active)
+            {
+                if (shown)
                 {
-                    uid = !organ.uniqueOrganId.empty() ? organ.uniqueOrganId : organ.id;
-                    break;
+                    shown = false;
+                    ClearTrayLoadingIndicator();
+                    printf("[TrayLoad] Organ loading indicator stopped.\n");
+                }
+                continue;
+            }
+            if (loadingWnd)
+                sawLoading = true;
+
+            // Set by the deferred load as soon as it starts; for other loads the
+            // organ title extracted from the loading window is used instead.
+            int idx = g_streamDeckLoadingInstalledOrganIndex.load();
+            if (idx != nameIdx)
+            {
+                nameIdx = idx;
+                organName.clear();
+                if (idx > 0)
+                {
+                    std::vector<std::wstring> names = LoadInstalledOrganNames();
+                    if (idx <= static_cast<int>(names.size()))
+                        organName = TrimOrganName(names[idx - 1]);
+                }
+            }
+            // g_hauptwerkOrganTitle is shared with other threads: sample it about
+            // once per second only.
+            if (organName.empty() && (!shown || (tick % 10) == 0))
+                fallbackTitle = g_hauptwerkOrganTitle;
+            const std::wstring& name = organName.empty() ? fallbackTitle : organName;
+
+            // The percentage belongs to this request only once Hauptwerk's loading
+            // window has been seen (it may still hold the previous load's value).
+            int pct = sawLoading ? g_streamDeckLoadingProgress.load() : 0;
+            int fill = (pct > 0) ? (pct > 100 ? 100 : pct) : -1;
+            const wchar_t* base = GetStandbyIconForCurrentDeviceState();
+            // Source of the red console frame that is redrawn green as the organ loads.
+            const wchar_t* frameIcon = kIconStandbye1;
+
+            std::wstring tip = (fill >= 0)
+                ? L"Loading organ " + std::to_wstring(fill) + L"%"
+                : std::wstring(L"Preparing organ load...");
+            if (!name.empty())
+                tip += L"\n" + name;
+
+            // A determinate frame is only redrawn when something changed; the
+            // running segment is redrawn every tick.
+            if (shown && fill >= 0 && fill == lastPct && lastBase == base && lastTip == tip)
+                continue;
+
+            if (SetTrayLoadingIndicator(base, frameIcon, fill, step++, tip.c_str()))
+            {
+                if (!shown)
+                    printf("[TrayLoad] Organ loading indicator started (organ index=%d).\n", idx);
+                shown = true;
+                lastPct = fill;
+                lastBase = base;
+                lastTip = tip;
+            }
+        }
+        if (shown)
+            ClearTrayLoadingIndicator();
+        return 0;
+    }
+
+    void EnsureTrayLoadIndicatorThread()
+    {
+        if (g_trayLoadIndicatorThread)
+        {
+            DWORD exitCode = 0;
+            if (GetExitCodeThread(g_trayLoadIndicatorThread, &exitCode) && exitCode != STILL_ACTIVE)
+            {
+                CloseHandle(g_trayLoadIndicatorThread);
+                g_trayLoadIndicatorThread = nullptr;
+            }
+        }
+        if (!g_trayLoadIndicatorThread)
+            g_trayLoadIndicatorThread = CreateThread(nullptr, 0, TrayLoadIndicatorThread, nullptr, 0, nullptr);
+    }
+
+    // ----- Cache presets: "Rank Audio/Memory Options and Routing" dialog session -----
+    // Hauptwerk log entries used (Config0-Logs\HauptwerkLog.html):
+    //   INF:2106 Starting to load the organ file <name>.Organ_Hauptwerk_xml  (before the dialog)
+    //   INF:2229 The rank audio output routing was updated - sample set data cache will be (re)generated.
+    //   INF:2157 / INF:2159 The organ <name>.Organ_Hauptwerk_xml has been loaded.
+    //   INF:0060 The current action has been cancelled.
+    std::atomic<bool> g_rankPresetSessionRunning{ false };
+
+    // Reads the Hauptwerk log (UTF-8 HTML that Hauptwerk keeps appending to) from
+    // 'offset' to the end, limited to the last maxBytes.
+    bool ReadHauptwerkLogText(unsigned long long offset, size_t maxBytes, std::wstring& text)
+    {
+        text.clear();
+        std::wstring path = GetHauptwerkLogFilePath();
+        if (path.empty())
+            return false;
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            return false;
+        bool ok = false;
+        LARGE_INTEGER size{};
+        if (GetFileSizeEx(h, &size))
+        {
+            unsigned long long total = static_cast<unsigned long long>(size.QuadPart);
+            if (offset > total)
+                offset = 0; // Hauptwerk started a new log
+            if (total - offset > maxBytes)
+                offset = total - maxBytes;
+            std::string raw(static_cast<size_t>(total - offset), '\0');
+            LARGE_INTEGER pos{};
+            pos.QuadPart = static_cast<LONGLONG>(offset);
+            DWORD read = 0;
+            if (raw.empty())
+            {
+                ok = true;
+            }
+            else if (SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) &&
+                     ReadFile(h, &raw[0], static_cast<DWORD>(raw.size()), &read, nullptr))
+            {
+                raw.resize(read);
+                int n = MultiByteToWideChar(CP_UTF8, 0, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+                if (n > 0)
+                {
+                    text.resize(n);
+                    MultiByteToWideChar(CP_UTF8, 0, raw.data(), static_cast<int>(raw.size()), &text[0], n);
+                }
+                ok = true;
+            }
+        }
+        CloseHandle(h);
+        return ok;
+    }
+
+    unsigned long long GetHauptwerkLogSize()
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        std::wstring path = GetHauptwerkLogFilePath();
+        if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+            return 0;
+        return (static_cast<unsigned long long>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+    }
+
+    // Organ file name of the newest INF:2106 entry, if that load is still in
+    // progress (no loaded/cancelled entry after it) and the entry is recent.
+    std::wstring FindOrganLoadInProgressFromLog()
+    {
+        std::wstring text;
+        if (!ReadHauptwerkLogText(0, 256 * 1024, text))
+            return {};
+        const std::wstring marker = L"INF:2106 Starting to load the organ file ";
+        size_t pos = text.rfind(marker);
+        if (pos == std::wstring::npos)
+            return {};
+        size_t nameStart = pos + marker.size();
+        size_t nameEnd = text.find(L".Organ_Hauptwerk_xml", nameStart);
+        if (nameEnd == std::wstring::npos || nameEnd - nameStart > 512)
+            return {};
+        for (const wchar_t* finished : { L"INF:2157 ", L"INF:2159 ", L"INF:0060 " })
+        {
+            if (text.find(finished, nameEnd) != std::wstring::npos)
+                return {};
+        }
+
+        // Entry format: "<P>YYYY-MM-DD-HH-MM-SS: INF:2106 ..." (local time).
+        size_t entry = text.rfind(L"<P>", pos);
+        int y = 0, mo = 0, d = 0, hh = 0, mi = 0, ss = 0;
+        if (entry == std::wstring::npos ||
+            swscanf_s(text.c_str() + entry + 3, L"%d-%d-%d-%d-%d-%d", &y, &mo, &d, &hh, &mi, &ss) != 6)
+            return {};
+        SYSTEMTIME entryTime{};
+        entryTime.wYear = static_cast<WORD>(y);
+        entryTime.wMonth = static_cast<WORD>(mo);
+        entryTime.wDay = static_cast<WORD>(d);
+        entryTime.wHour = static_cast<WORD>(hh);
+        entryTime.wMinute = static_cast<WORD>(mi);
+        entryTime.wSecond = static_cast<WORD>(ss);
+        SYSTEMTIME nowTime{};
+        GetLocalTime(&nowTime);
+        FILETIME ftEntry{}, ftNow{};
+        if (!SystemTimeToFileTime(&entryTime, &ftEntry) || !SystemTimeToFileTime(&nowTime, &ftNow))
+            return {};
+        ULARGE_INTEGER a{}, b{};
+        a.LowPart = ftEntry.dwLowDateTime; a.HighPart = ftEntry.dwHighDateTime;
+        b.LowPart = ftNow.dwLowDateTime;   b.HighPart = ftNow.dwHighDateTime;
+        long long ageSeconds = (static_cast<long long>(b.QuadPart) - static_cast<long long>(a.QuadPart)) / 10000000LL;
+        if (ageSeconds < -60 || ageSeconds > 600)
+            return {};
+
+        std::wstring name = text.substr(nameStart, nameEnd - nameStart);
+        size_t amp;
+        while ((amp = name.find(L"&amp;")) != std::wstring::npos)
+            name.replace(amp, 5, L"&");
+        return name;
+    }
+
+    std::wstring FindUniqueOrganIdByOrganFileName(const std::wstring& organFileName)
+    {
+        const std::wstring wanted = TrimOrganName(organFileName);
+        if (wanted.empty())
+            return {};
+        for (const auto& organ : LoadInstalledOrganInfos())
+        {
+            if ((!organ.name.empty() && _wcsicmp(TrimOrganName(organ.name).c_str(), wanted.c_str()) == 0) ||
+                (!organ.displayName.empty() && _wcsicmp(TrimOrganName(organ.displayName).c_str(), wanted.c_str()) == 0))
+                return organ.uniqueOrganId;
+        }
+        return {};
+    }
+
+    // 1-based installed organ index of an organ file name taken from the log, or 0.
+    int FindInstalledOrganIndexByOrganFileName(const std::wstring& organFileName)
+    {
+        const std::wstring uid = FindUniqueOrganIdByOrganFileName(organFileName);
+        if (uid.empty())
+            return 0;
+        std::vector<InstalledOrganInfo> organs = LoadInstalledOrganInfos();
+        for (size_t i = 0; i < organs.size(); ++i)
+        {
+            if (organs[i].uniqueOrganId == uid)
+                return static_cast<int>(i) + 1;
+        }
+        return 0;
+    }
+
+    struct HauptwerkLogLoadEvents
+    {
+        bool started = false;          // INF:2106: an organ load started
+        bool loaded = false;           // INF:2157 / INF:2159: an organ load completed
+        bool cancelled = false;        // INF:0060
+        bool loadInProgress = false;   // the last start has no loaded/cancelled entry after it
+        std::wstring loadedOrganFile;  // organ file of the last completed load
+    };
+
+    // Reads the Hauptwerk log entries appended since 'offset' and advances it past
+    // the last complete entry ("...</P>"): Hauptwerk keeps rewriting the closing
+    // tags at the end of the file, so the next entry starts right there.
+    // parse == false only positions 'offset' (first call). Returns false if the log
+    // could not be read.
+    bool PollHauptwerkLogLoadEvents(const std::wstring& logPath, unsigned long long& offset, bool parse,
+                                    HauptwerkLogLoadEvents& ev)
+    {
+        ev = HauptwerkLogLoadEvents{};
+        if (logPath.empty())
+            return false;
+        HANDLE h = CreateFileW(logPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            return false;
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(h, &size))
+        {
+            CloseHandle(h);
+            return false;
+        }
+        const unsigned long long total = static_cast<unsigned long long>(size.QuadPart);
+        unsigned long long start = offset;
+        if (!parse)
+            start = (total > 65536) ? total - 65536 : 0;
+        else if (start > total)
+            start = 0; // Hauptwerk started a new log
+        if (total - start > 1024 * 1024)
+            start = total - 1024 * 1024;
+        offset = start;
+
+        std::string raw(static_cast<size_t>(total - start), '\0');
+        DWORD read = 0;
+        LARGE_INTEGER pos{};
+        pos.QuadPart = static_cast<LONGLONG>(start);
+        bool ok = raw.empty() ||
+                  (SetFilePointerEx(h, pos, nullptr, FILE_BEGIN) &&
+                   ReadFile(h, &raw[0], static_cast<DWORD>(raw.size()), &read, nullptr));
+        CloseHandle(h);
+        if (!ok)
+            return false;
+        raw.resize(read);
+
+        size_t entriesEnd = raw.rfind("</P>");
+        if (entriesEnd == std::string::npos)
+        {
+            if (!parse)
+                offset = total;
+            return true;
+        }
+        entriesEnd += 4;
+        offset = start + entriesEnd;
+        if (!parse)
+            return true;
+
+        std::wstring text;
+        int n = MultiByteToWideChar(CP_UTF8, 0, raw.data(), static_cast<int>(entriesEnd), nullptr, 0);
+        if (n <= 0)
+            return true;
+        text.resize(n);
+        MultiByteToWideChar(CP_UTF8, 0, raw.data(), static_cast<int>(entriesEnd), &text[0], n);
+
+        const size_t npos = std::wstring::npos;
+        size_t pStart = text.rfind(L"INF:2106 ");
+        size_t p2157 = text.rfind(L"INF:2157 ");
+        size_t p2159 = text.rfind(L"INF:2159 ");
+        size_t pLoaded = p2157;
+        if (p2159 != npos && (pLoaded == npos || p2159 > pLoaded))
+            pLoaded = p2159;
+        size_t pCancel = text.rfind(L"INF:0060 ");
+        auto afterStart = [pStart, npos](size_t p) { return p != npos && (pStart == npos || p > pStart); };
+
+        ev.started = (pStart != npos);
+        ev.loaded = (pLoaded != npos);
+        ev.cancelled = (pCancel != npos);
+        ev.loadInProgress = ev.started && !afterStart(pLoaded) && !afterStart(pCancel);
+        if (ev.loaded)
+        {
+            const std::wstring marker = L"The organ ";
+            size_t nameStart = text.find(marker, pLoaded);
+            if (nameStart != npos && nameStart - pLoaded < 16)
+            {
+                nameStart += marker.size();
+                size_t nameEnd = text.find(L".Organ_Hauptwerk_xml", nameStart);
+                if (nameEnd != npos && nameEnd - nameStart <= 512)
+                {
+                    std::wstring name = text.substr(nameStart, nameEnd - nameStart);
+                    size_t amp;
+                    while ((amp = name.find(L"&amp;")) != npos)
+                        name.replace(amp, 5, L"&");
+                    ev.loadedOrganFile = name;
                 }
             }
         }
+        return true;
+    }
 
+    struct RankLogOutcome
+    {
+        bool accepted = false;   // INF:2229: new rank settings, cache will be regenerated
+        bool loaded = false;     // INF:2157 / INF:2159
+        bool cancelled = false;  // INF:0060
+    };
+
+    RankLogOutcome ReadRankLogOutcome(unsigned long long fromOffset)
+    {
+        RankLogOutcome r;
+        std::wstring text;
+        if (ReadHauptwerkLogText(fromOffset, 1024 * 1024, text))
+        {
+            r.accepted = text.find(L"INF:2229 ") != std::wstring::npos;
+            r.loaded = text.find(L"INF:2157 ") != std::wstring::npos || text.find(L"INF:2159 ") != std::wstring::npos;
+            r.cancelled = text.find(L"INF:0060 ") != std::wstring::npos;
+        }
+        return r;
+    }
+
+    bool IsLoadingOrganWindowVisible()
+    {
+        HWND h = FindWindowW(nullptr, L"Loading organ");
+        return h != nullptr && IsWindow(h) && IsWindowVisible(h);
+    }
+
+    // Started when the rank options dialog appears. The files of the preset in use
+    // are parked while the dialog is open, so that on OK Hauptwerk writes a new
+    // cache/settings pair (a new preset) instead of overwriting them. On cancel the
+    // parked files are moved back.
+    DWORD WINAPI RankPresetSessionThread(LPVOID)
+    {
+        struct SessionGuard { ~SessionGuard() { g_rankPresetSessionRunning.store(false); } } guard;
+
+        const std::wstring dialogTitle = GetRankOptionsDialogTitle();
+        auto dialogOpen = [&dialogTitle]()
+        {
+            HWND h = FindWindowW(nullptr, dialogTitle.c_str());
+            return h != nullptr && IsWindow(h) && IsWindowVisible(h);
+        };
+        auto hauptwerkGone = []()
+        {
+            HWND w = g_hauptwerkMainWindow.load();
+            return w == nullptr || !IsWindow(w);
+        };
+
+        // 1. Identify the organ: Hauptwerk logs the organ file before showing the dialog.
+        std::wstring uid;
+        std::wstring organFile;
+        for (int attempt = 0; attempt < 25 && running && uid.empty(); ++attempt)
+        {
+            organFile = FindOrganLoadInProgressFromLog();
+            if (!organFile.empty())
+                uid = FindUniqueOrganIdByOrganFileName(organFile);
+            if (uid.empty() && g_pendingOrganLoad.load())
+                uid = GetInstalledOrganUniqueId(g_streamDeckLoadingInstalledOrganIndex.load());
+            if (uid.empty())
+            {
+                if (!dialogOpen())
+                    break;
+                Sleep(200);
+            }
+        }
         if (uid.empty())
         {
-            printf("[CachePreserve] Could not resolve organ from title '%S'; skipping active cache preservation.\n",
-                   organTitle.c_str());
-            return;
+            printf("[CachePreset] Rank options dialog: organ not identified (log: '%S'); files left untouched.\n",
+                   organFile.c_str());
+            return 0;
         }
+        const unsigned long long logMarker = GetHauptwerkLogSize();
 
-        bool activeCacheExists = false;
-        EnumerateCachePresets(uid, activeCacheExists);
-        if (!activeCacheExists)
-        {
-            printf("[CachePreserve] No active cache file present for organ %S; nothing to preserve.\n", uid.c_str());
-            return;
-        }
-
-        // Build a descriptive name: keep the remembered active-cache name if any,
-        // otherwise auto-generate one with a timestamp.
-        std::wstring name = GetActiveCacheName(uid);
-        if (name.empty())
-        {
-            wchar_t stamp[64] = {};
-            SYSTEMTIME st = {};
-            GetLocalTime(&st);
-            swprintf(stamp, _countof(stamp), L"Auto-saved %04d-%02d-%02d %02d:%02d",
-                     st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
-            name = stamp;
-        }
-
-        int presetNumber = 0;
+        // 2. Park the files of the preset in use.
+        int parked = 0;
         std::wstring err;
-        if (SaveActiveCacheAsPreset(uid, name, presetNumber, err))
+        if (!ParkActivePresetForRebuild(uid, parked, err))
         {
-            printf("[CachePreserve] Active cache preserved as Preset%02d ('%S') for organ %S before Hauptwerk overwrite.\n",
-                   presetNumber, name.c_str(), uid.c_str());
+            printf("[CachePreset] Organ %S: could not park the preset in use: %S\n", uid.c_str(), err.c_str());
+            return 0;
         }
-        else
+        if (parked == 0)
         {
-            printf("[CachePreserve] Failed to preserve active cache for organ %S: %S\n",
-                   uid.c_str(), err.c_str());
+            printf("[CachePreset] Organ %S: %S\n", uid.c_str(), err.c_str());
+            return 0;
         }
+        printf("[CachePreset] Organ %S ('%S'): Preset%02d parked while the rank options dialog is open.\n",
+               uid.c_str(), organFile.c_str(), parked);
+
+        // 3. Wait for the dialog to close.
+        while (running && dialogOpen() && !hauptwerkGone())
+            Sleep(200);
+
+        // 4. Accepted (the load goes on) -> new preset in use; cancelled -> restore.
+        bool committed = false;
+        int newNumber = 0;
+        const ULONGLONG closedAt = GetTickCount64();
+        while (running && !hauptwerkGone())
+        {
+            RankLogOutcome outcome = ReadRankLogOutcome(logMarker);
+            if (outcome.cancelled && !outcome.accepted)
+                break;
+            bool loadingNow = g_isLoadingOrgan.load() || IsLoadingOrganWindowVisible();
+            if (outcome.accepted || outcome.loaded || (loadingNow && GetTickCount64() - closedAt > 1500))
+            {
+                committed = CommitRebuiltPreset(uid, parked, newNumber);
+                break;
+            }
+            if (GetTickCount64() - closedAt > 15000)
+                break;
+            Sleep(250);
+        }
+
+        if (!committed)
+        {
+            if (RollbackParkedPreset(uid, parked, 0, err))
+                printf("[CachePreset] Organ %S: rank options not applied; Preset%02d restored.\n", uid.c_str(), parked);
+            else
+                printf("[CachePreset] Organ %S: restoring Preset%02d failed: %S\n", uid.c_str(), parked, err.c_str());
+            return 0;
+        }
+        printf("[CachePreset] Organ %S: new rank options accepted -> Preset%02d in use (Preset%02d kept).\n",
+               uid.c_str(), newNumber, parked);
+
+        // 5. A load cancelled before Hauptwerk wrote any new file is undone.
+        const ULONGLONG committedAt = GetTickCount64();
+        while (running && GetTickCount64() - committedAt < 60ULL * 60ULL * 1000ULL)
+        {
+            RankLogOutcome outcome = ReadRankLogOutcome(logMarker);
+            if (outcome.loaded)
+                break;
+            if (outcome.cancelled || hauptwerkGone())
+            {
+                if (RollbackParkedPreset(uid, parked, newNumber, err))
+                    printf("[CachePreset] Organ %S: load cancelled before any new file was written; back to Preset%02d.\n",
+                           uid.c_str(), parked);
+                else
+                    printf("[CachePreset] Organ %S: load cancelled; Preset%02d kept (%S).\n",
+                           uid.c_str(), newNumber, err.c_str());
+                break;
+            }
+            Sleep(500);
+        }
+        return 0;
     }
 
     DWORD WINAPI HauptwerkTitleMonitorThread(LPVOID)
@@ -1421,6 +1946,16 @@ namespace
 
         IconState lastState = IconState::Unknown;
         DeviceState lastDeviceState = deviceState.load();
+
+        // Organ loads seen in the Hauptwerk log (see the poll below).
+        std::wstring hwLogPath;
+        ULONGLONG hwLogPathTick = 0;
+        unsigned long long hwLogOffset = 0;
+        bool hwLogPrimed = false;
+        std::wstring logLoadedOrganFile;
+        bool reloadInProgress = false;
+        ULONGLONG reloadIdleSince = 0;
+        int onlineInstalledOrganIndex = 0;
         while (running)
         {
             // Track whether the physical console connection state has
@@ -1471,6 +2006,9 @@ namespace
                 // icon/tooltip by resetting the cached state.
                 lastState = IconState::Unknown;
                 lastDeviceState = currentDeviceState;
+                reloadInProgress = false;
+                onlineInstalledOrganIndex = 0;
+                logLoadedOrganFile.clear();
 
                 if (deviceState.load() == DeviceState::Disconnected)
                 {
@@ -1486,6 +2024,78 @@ namespace
 			{
 				Sleep(200);
 				continue;
+			}
+			// Preset badge in Hauptwerk's bottom-left corner: only while an organ is online.
+			std::wstring presetOverlayLabel;
+
+			// A load started from the Hauptwerk menus while an organ is loaded (e.g.
+			// "Load organ, adjusting rank ...") may never show the plain "Hauptwerk"
+			// title: the log tells that the organ was unloaded and when the new load
+			// ends, so the stale online title is ignored until then.
+			bool reloadStartedWhileOnline = false;
+			{
+				ULONGLONG nowTick = GetTickCount64();
+				if (hwLogPath.empty() || nowTick - hwLogPathTick > 5000)
+				{
+					hwLogPathTick = nowTick;
+					std::wstring path = GetHauptwerkLogFilePath();
+					if (path != hwLogPath)
+					{
+						hwLogPath = path;
+						hwLogPrimed = false;
+					}
+				}
+				HauptwerkLogLoadEvents ev;
+				if (!hwLogPrimed)
+				{
+					hwLogPrimed = PollHauptwerkLogLoadEvents(hwLogPath, hwLogOffset, false, ev);
+				}
+				else if (PollHauptwerkLogLoadEvents(hwLogPath, hwLogOffset, true, ev))
+				{
+					if (ev.started && ev.loadInProgress)
+						logLoadedOrganFile.clear();
+					else if (ev.loaded && !ev.loadedOrganFile.empty())
+						logLoadedOrganFile = ev.loadedOrganFile;
+
+					if (ev.started && lastState == IconState::Online)
+					{
+						reloadStartedWhileOnline = true;
+						reloadInProgress = ev.loadInProgress;
+						reloadIdleSince = 0;
+					}
+					else if (reloadInProgress && !ev.loadInProgress && (ev.loaded || ev.cancelled))
+					{
+						reloadInProgress = false;
+						printf("[TitleMonitor] Organ reload ended (%s, Hauptwerk log).\n", ev.loaded ? "loaded" : "cancelled");
+					}
+				}
+
+				// Safety net if the log never reports the end of the load.
+				if (reloadInProgress && !reloadStartedWhileOnline)
+				{
+					if (g_isLoadingOrgan.load() || g_rankOptionsDialogActive.load() || g_rankPresetSessionRunning.load())
+						reloadIdleSince = 0;
+					else if (reloadIdleSince == 0)
+						reloadIdleSince = nowTick;
+					else if (nowTick - reloadIdleSince > 60000)
+					{
+						reloadInProgress = false;
+						printf("[TitleMonitor] Organ reload: no end found in the Hauptwerk log, resuming title tracking.\n");
+					}
+				}
+			}
+			if (reloadStartedWhileOnline)
+			{
+				int previousIndex = g_currentLoadedInstalledOrganIndex.load();
+				if (previousIndex <= 0)
+					previousIndex = onlineInstalledOrganIndex;
+				printf("[TitleMonitor] Organ load started while installed organ %d was loaded (Hauptwerk log): handling it as an unload.\n",
+					previousIndex);
+				// Before the (slow) Bidule save: the load watcher checks it to tell a
+				// cancelled loading window from a completed load.
+				isOrganLoaded = false;
+				if (!g_pendingOrganLoad.load())
+					CloseBiduleForOrgan(previousIndex, true);
 			}
 
 			// Also monitor if Hauptwerk's "Auto-detecting MIDI settings" dialog is open
@@ -1507,25 +2117,28 @@ namespace
 				}
 			}
 
-			// Detect Hauptwerk's "Rank Audio/Memory Options and Routing" dialog. It
-			// appears when the user chooses to load an organ while adjusting rank/
-			// audio/memory options. At this point the organ being (re)loaded is not
-			// yet known, so we only flag that the next organ load is a cache rebuild.
-			// The active cache is actually preserved later, when the "Loading organ"
-			// window appears and its organ title is extracted (the organ is then
-			// known, and the user has already confirmed the dialog).
+			// Detect Hauptwerk's "Rank Audio/Memory Options and Routing" dialog (organ
+			// load while adjusting rank options). While it is open, the files of the
+			// preset in use are parked so that on OK Hauptwerk creates a new preset.
 			{
 				std::wstring rankDlgTitle = GetRankOptionsDialogTitle();
 				HWND hRankDlg = FindWindowW(nullptr, rankDlgTitle.c_str());
-				bool rankDlgPresent = (hRankDlg != nullptr && IsWindow(hRankDlg));
+				bool rankDlgPresent = (hRankDlg != nullptr && IsWindow(hRankDlg) && IsWindowVisible(hRankDlg));
 				if (rankDlgPresent)
 				{
 					if (!g_rankOptionsDialogActive.load())
 					{
 						g_rankOptionsDialogActive.store(true);
-						g_rankCacheRebuildPending.store(true);
-						g_rankCacheRebuildTick.store(GetTickCount());
-						printf("[TitleMonitor] Dialog '%S' detected! Next organ load flagged as cache rebuild.\n", rankDlgTitle.c_str());
+						printf("[TitleMonitor] Dialog '%S' detected.\n", rankDlgTitle.c_str());
+						bool expected = false;
+						if (g_rankPresetSessionRunning.compare_exchange_strong(expected, true))
+						{
+							HANDLE hSession = CreateThread(nullptr, 0, RankPresetSessionThread, nullptr, 0, nullptr);
+							if (hSession)
+								CloseHandle(hSession);
+							else
+								g_rankPresetSessionRunning.store(false);
+						}
 					}
 				}
 				else
@@ -1538,13 +2151,16 @@ namespace
 				}
 			}
 
-			if (std::wcscmp(title, L"Hauptwerk") == 0)
+			bool standbyTitle = (std::wcscmp(title, L"Hauptwerk") == 0);
+			if (standbyTitle)
+				reloadInProgress = false;
+			if (standbyTitle || reloadStartedWhileOnline)
 			{
 				if (lastState != IconState::Standby || deviceStateChanged)
 				{
 					g_streamDeckLoadingInstalledOrganIndex.store(0);
 					g_streamDeckLoadingProgress.store(0);
-					UpdateTrayIconTooltip(title);
+					UpdateTrayIconTooltip(standbyTitle ? title : L"Hauptwerk");
 					UpdateTrayIconFromFile(GetStandbyIconForCurrentDeviceState());
 					lastState = IconState::Standby;
 					isOrganLoaded = false;
@@ -1552,6 +2168,7 @@ namespace
 					if (!g_isLoadingOrgan.load() && !g_pendingOrganLoad.load())
 						CloseBiduleIfConfigured();
 					g_currentLoadedInstalledOrganIndex = 0;
+					onlineInstalledOrganIndex = 0;
 					g_hauptwerkOrganTitle.clear();
 					NotifyOrganInfoTitleChanged();
 					g_trayIconImageStatus = TrayIconImageStatus::Standby;
@@ -1562,8 +2179,8 @@ namespace
 
 					// If Hauptwerk must be hidden whenever no organ is loaded
 					// (Control_MainStartUpModeCode < 4), hide it again now that
-					// the organ has been unloaded.
-					if (g_hauptwerkHideWhenNoOrgan.load())
+					// the organ has been unloaded (not while it is reloading one).
+					if (standbyTitle && g_hauptwerkHideWhenNoOrgan.load())
 					{
 						HWND hwMain = g_hauptwerkMainWindow.load();
 						if (hwMain)
@@ -1586,10 +2203,11 @@ namespace
 					}
 				}
 			}
-			else if (std::wcsncmp(title, L"Hauptwerk -", 11) == 0)
+			else if (std::wcsncmp(title, L"Hauptwerk -", 11) == 0 && !reloadInProgress)
 			{
 				g_streamDeckLoadingProgress.store(100);
 				bool enteringOnlineState = (lastState != IconState::Online);
+				bool enteringFromStandby = (lastState == IconState::Standby);
 				if (enteringOnlineState || deviceStateChanged)
 				{
 					UpdateTrayIconTooltip(title);
@@ -1620,7 +2238,38 @@ namespace
 				if (enteringOnlineState)
 				{
 					int loadedInstalledOrganIndex = g_currentLoadedInstalledOrganIndex.load();
+					if (loadedInstalledOrganIndex <= 0 && enteringFromStandby)
+					{
+						// The load watcher did not resolve the organ (e.g. a load it
+						// meant to reroute completed anyway): resolve it from the title,
+						// or else from the organ file of the load completed in the log.
+						int iidx = FindOrganNameIndex(LoadInstalledOrganNames(), ExtractOrganTitle(title));
+						int resolved = (iidx >= 0) ? iidx + 1 : 0;
+						const char* source = "window title";
+						if (resolved <= 0 && !logLoadedOrganFile.empty())
+						{
+							resolved = FindInstalledOrganIndexByOrganFileName(logLoadedOrganFile);
+							source = "Hauptwerk log";
+						}
+						if (resolved > 0)
+						{
+							loadedInstalledOrganIndex = resolved;
+							g_currentLoadedInstalledOrganIndex = loadedInstalledOrganIndex;
+							g_pendingManualRerouteInstalledOrganIndex.store(0);
+							EnqueueMidiOutMessage(CC_ch16 | (BF_0x51 << 8) | (loadedInstalledOrganIndex << 16));
+							printf("[TitleMonitor] Loaded organ resolved from the %s: installed index %d.\n",
+								source, loadedInstalledOrganIndex);
+						}
+						else
+						{
+							printf("[TitleMonitor] Loaded organ not resolved (title '%S', log '%S').\n",
+								ExtractOrganTitle(title).c_str(), logLoadedOrganFile.c_str());
+						}
+					}
+					onlineInstalledOrganIndex = loadedInstalledOrganIndex;
 					printf("[StreamDeck] Online state reached, notifying loaded installed organ index=%d\n", loadedInstalledOrganIndex);
+					if (loadedInstalledOrganIndex > 0)
+						SaveLastLoadedOrgan(GetInstalledOrganUniqueId(loadedInstalledOrganIndex));
 					NotifyStreamDeckOrganState(loadedInstalledOrganIndex);
 					if (loadedInstalledOrganIndex > 0 && ShouldUseBiduleForInstalledOrgan(loadedInstalledOrganIndex))
 					{
@@ -1752,6 +2401,7 @@ namespace
 								if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY))
 								{
 									SendBiduleOscOpenProfile(targetProfilePath);
+									BiduleGainMemoryArmRestore(isDefaultProfileFallback ? std::wstring() : targetProfilePath);
 										g_biduleEmptyLoaded.store(false);
 										Sleep(200);
 
@@ -1803,17 +2453,34 @@ namespace
 					}
 				}
 
+				// Show the cache preset in use in Hauptwerk's title instead of the
+				// audio output device. Refreshed every 2 s (a rename or preset
+				// switch shows up without re-reading Settings.xml every cycle).
 				std::wstring cleanOrganTitle = ExtractOrganTitle(title);
-				std::wstring outputDeviceName = GetInstalledOrganOutputDeviceName(g_currentLoadedInstalledOrganIndex.load());
-				if (!cleanOrganTitle.empty() && !outputDeviceName.empty())
+				if (!cleanOrganTitle.empty())
 				{
-					std::wstring desiredTitle = L"Hauptwerk - " + cleanOrganTitle + L" [" + outputDeviceName + L"]";
+					static std::wstring s_presetLabelUid;
+					static std::wstring s_presetLabel;
+					static ULONGLONG s_presetLabelTick = 0;
+					std::wstring uidNow = GetInstalledOrganUniqueId(g_currentLoadedInstalledOrganIndex.load());
+					ULONGLONG nowTick = GetTickCount64();
+					if (uidNow != s_presetLabelUid || nowTick - s_presetLabelTick > 2000)
+					{
+						s_presetLabelUid = uidNow;
+						s_presetLabel = uidNow.empty() ? std::wstring() : GetCurrentCachePresetLabel(uidNow);
+						s_presetLabelTick = nowTick;
+					}
+					std::wstring desiredTitle = L"Hauptwerk - " + cleanOrganTitle;
+					if (!s_presetLabel.empty())
+						desiredTitle += L" [" + s_presetLabel + L"]";
 					if (desiredTitle != title)
 						SetWindowTextW(mainWindow, desiredTitle.c_str());
+					presetOverlayLabel = s_presetLabel;
 				}
 			}
+			SetHauptwerkPresetOverlay(mainWindow, presetOverlayLabel);
 
-            lastDeviceState = currentDeviceState;
+			lastDeviceState = currentDeviceState;
             Sleep(200);
         }
 
@@ -2002,6 +2669,27 @@ namespace
         return best;
     }
 
+    // True when a visible top-level window title starts with prefix. GetWindowText
+    // on another process's window reads the cached caption (never blocks).
+    static bool IsVisibleWindowWithTitlePrefix(const wchar_t* prefix)
+    {
+        struct Ctx { const wchar_t* prefix; size_t len; bool found; } ctx{ prefix, wcslen(prefix), false };
+        EnumWindows([](HWND h, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            if (!IsWindowVisible(h))
+                return TRUE;
+            wchar_t title[256] = {};
+            GetWindowTextW(h, title, static_cast<int>(_countof(title)));
+            if (_wcsnicmp(title, c->prefix, c->len) == 0)
+            {
+                c->found = true;
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+        return ctx.found;
+    }
+
     DWORD WINAPI OrganLoadingWatchThread(LPVOID)
     {
         bool wasLoading = false;
@@ -2009,14 +2697,116 @@ namespace
         bool titleExtracted = false;
         bool cancelDetected = false;
         bool reroutedManualLoad = false;
-        // Per-load latch: ensures the active cache is preserved at most once for a
-        // given "Loading organ" session triggered by a rank-options cache rebuild.
-        bool cachePreservedThisLoad = false;
+        bool rerouteAdjusting = false;
+        // "Load organ, adjusting rank audio/memory options/routing ..." session.
+        // Hauptwerk loads in phases ("Loading organ" windows and the rank options
+        // dialog), so while a session is active a "Loading organ" window closing
+        // without an organ is not treated as a cancel right away: the reset is
+        // deferred until the whole session ends without an organ loaded.
+        bool adjustActive = false;
+        bool adjustBridge = false;      // the bridge invoked the adjusting item
+        bool adjustRankSeen = false;    // rank options dialog shown in this session
+        bool adjustDeferredCancel = false;
+        unsigned adjustSeqAtDefer = 0;
+        ULONGLONG adjustLastActivity = 0;
+        auto endAdjustSession = [&](const char* reason) {
+            if (adjustActive)
+                printf("[AdjustLoad] Adjusting load session ended (%s).\n", reason);
+            adjustActive = false;
+            adjustBridge = false;
+            adjustRankSeen = false;
+            adjustDeferredCancel = false;
+        };
+        unsigned loadSeqAtStart = g_organLoadRequestSeq.load();
+
+        // A cancelled load leaves no organ loaded: clear the indexes set while the
+        // loading window was open and notify like an unload, so the console LEDs and
+        // the Stream Deck (back to the base profile) do not show the organ as loaded.
+        // transient = another load follows (new request or manual-load reroute): keep
+        // the pending flag and the switch visuals. Bidule is not touched: its organ
+        // profile is only loaded once the organ load completes.
+        auto resetCancelledLoad = [](bool transient) {
+            g_currentLoadedInstalledOrganIndex = 0;
+            g_currentLoadedFavoriteIndex = 0;
+            g_streamDeckLoadingInstalledOrganIndex.store(0);
+            g_streamDeckLoadingProgress.store(0);
+            g_hauptwerkOrganTitle.clear();
+            NotifyOrganInfoTitleChanged();
+            if (!transient)
+                g_pendingOrganLoad = false;
+            SendUnloadOrganMidiMessage(!transient);
+            printf("[OrganLoadingWatch] Cancelled load reset as unload (%s).\n",
+                transient ? "another load follows" : "no organ loaded");
+        };
         while (running)
         {
             HWND hWnd = FindWindowW(nullptr, L"Loading organ");
             bool loadingWindowExists = (hWnd != nullptr && IsWindow(hWnd));
             bool loading = (loadingWindowExists && IsWindowVisible(hWnd));
+
+            {
+                ULONGLONG now = GetTickCount64();
+                if (g_adjustBridgeInvokeTick.exchange(0) != 0)
+                {
+                    endAdjustSession("new bridge adjusting load");
+                    adjustActive = true;
+                    adjustBridge = true;
+                    adjustLastActivity = now;
+                    g_adjustMenuPickTick.store(0);
+                    printf("[AdjustLoad] Bridge invoked '%S': rank options dialog expected.\n", mLOAD_ORGAN_ADJUSTING_ITEM);
+                }
+                ULONGLONG pickTick = g_adjustMenuPickTick.load();
+                if (pickTick != 0)
+                {
+                    if (IsVisibleWindowWithTitlePrefix(L"Load organ"))
+                    {
+                        g_adjustMenuPickTick.store(0);
+                        if (!adjustActive)
+                        {
+                            adjustActive = true;
+                            adjustBridge = false;
+                            adjustRankSeen = false;
+                            adjustDeferredCancel = false;
+                        }
+                        adjustLastActivity = now;
+                        printf("[AdjustLoad] User picked '%S' in the Hauptwerk Organ menu.\n", mLOAD_ORGAN_ADJUSTING_ITEM);
+                    }
+                    else if (now - pickTick > 3000)
+                    {
+                        // Menu dismissed with the item highlighted: no dialog followed.
+                        g_adjustMenuPickTick.store(0);
+                    }
+                }
+                if (adjustActive)
+                {
+                    std::wstring rankDlgTitle = GetRankOptionsDialogTitle();
+                    HWND hRankDlg = FindWindowW(nullptr, rankDlgTitle.c_str());
+                    bool rankDlgPresent = (hRankDlg != nullptr && IsWindow(hRankDlg) && IsWindowVisible(hRankDlg));
+                    if (rankDlgPresent && !adjustRankSeen)
+                    {
+                        adjustRankSeen = true;
+                        printf("[AdjustLoad] Rank options dialog shown (HWND=%p).\n", (void*)hRankDlg);
+                        if (GetForegroundWindow() != hRankDlg)
+                            SetForegroundWindow(hRankDlg);
+                    }
+                    // A cancelled "Loading organ" window may stay around hidden, so
+                    // only a visible one counts as activity.
+                    if (rankDlgPresent || loading || IsVisibleWindowWithTitlePrefix(L"Load organ"))
+                    {
+                        adjustLastActivity = now;
+                    }
+                    else if (now - adjustLastActivity > 5000)
+                    {
+                        if (adjustDeferredCancel && !isOrganLoaded)
+                        {
+                            printf("[AdjustLoad] No organ loaded at the end of the adjusting load: deferred cancel reset.\n");
+                            resetCancelledLoad(g_pendingManualRerouteInstalledOrganIndex.load() != 0 ||
+                                               g_organLoadRequestSeq.load() != adjustSeqAtDefer);
+                        }
+                        endAdjustSession("no Hauptwerk load window left");
+                    }
+                }
+            }
             if (loadingWindowExists)
             {
                 hLastLoadingWnd = hWnd;
@@ -2036,9 +2826,17 @@ namespace
                     if (!organLoaded)
                     {
                         g_organLoadCancelled = true;
-                        SendUnloadOrganMidiMessage(false);
                         printf("[OrganLoadingWatch] CANCEL confirmed (isOrganLoaded=%d)\n", (int)organLoaded);
-
+                        bool transient = g_pendingManualRerouteInstalledOrganIndex.load() != 0 ||
+                                         g_organLoadRequestSeq.load() != loadSeqAtStart;
+                        if (adjustActive && !transient)
+                        {
+                            adjustDeferredCancel = true;
+                            adjustSeqAtDefer = loadSeqAtStart;
+                            printf("[AdjustLoad] Loading window closed without an organ during an adjusting load: reset deferred to the end of the session.\n");
+                        }
+                        else
+                            resetCancelledLoad(transient);
                     }
                     else
                     {
@@ -2052,35 +2850,6 @@ namespace
                 // but extract/match the organ title only once.
                 if (loading)
                 {
-                    // If the current organ load was triggered via the "Rank Audio/
-                    // Memory Options and Routing" dialog, Hauptwerk is rebuilding and
-                    // will overwrite the active cache. Preserve the current cache as a
-                    // preset first. This is checked every iteration (not only at title
-                    // extraction) so it is independent of the ordering between this
-                    // thread and the title-monitor thread that sets the flag.
-                    if (!cachePreservedThisLoad && g_rankCacheRebuildPending.load())
-                    {
-                        DWORD age = GetTickCount() - g_rankCacheRebuildTick.load();
-                        if (age <= 120000)
-                        {
-                            std::wstring organTitle = g_hauptwerkOrganTitle;
-                            if (organTitle.empty())
-                                organTitle = TryExtractOrganTitleFromLoadingWindow(hWnd);
-                            if (!organTitle.empty())
-                            {
-                                g_rankCacheRebuildPending.store(false);
-                                cachePreservedThisLoad = true;
-                                printf("[CachePreserve] Cache rebuild load detected for '%S'; preserving active cache.\n", organTitle.c_str());
-                                PreserveActiveCacheForOrganTitle(organTitle);
-                            }
-                        }
-                        else
-                        {
-                            g_rankCacheRebuildPending.store(false);
-                            printf("[CachePreserve] Stale cache-rebuild flag expired (%lu ms); skipping preservation.\n", age);
-                        }
-                    }
-
                     std::wstring title = TryExtractOrganTitleFromLoadingWindow(hWnd);
                     if (!title.empty() && !titleExtracted)
 
@@ -2112,16 +2881,28 @@ namespace
                         // buttons are lit correctly when the Stream Deck starts late.
                         std::vector<std::wstring> installedNames = LoadInstalledOrganNames();
                         int iidx = FindOrganNameIndex(installedNames, title);
+                        // Once the rank options dialog has been confirmed the load is
+                        // final (Hauptwerk is regenerating the cache and ignores a
+                        // cancel), so it must not be rerouted.
+                        bool rankOptionsConfirmed = (adjustActive && adjustRankSeen) ||
+                                                    g_rankOptionsDialogActive.load() ||
+                                                    g_rankPresetSessionRunning.load();
                         if (iidx < 0)
                         {
                             printf("[OrganLoadingWatch] NO MATCH for '%S' among %d installed organ(s).\n",
                                 title.c_str(), static_cast<int>(installedNames.size()));
                         }
-                        else if (!g_pendingOrganLoad.load() && !reroutedManualLoad)
+                        else if (!g_pendingOrganLoad.load() && !reroutedManualLoad && !(adjustActive && adjustBridge) &&
+                                 !rankOptionsConfirmed)
                         {
                             reroutedManualLoad = true;
-                            printf("[AudioPreload] Manual organ load detected: %S (index=%d). Cancelling and rerouting through deferred preload flow.\n",
-                                installedNames[iidx].c_str(), iidx + 1);
+                            // Adjusting load picked by the user: reroute through the
+                            // adjusting item so the rank options dialog is still shown
+                            // (unless the user has already confirmed it).
+                            rerouteAdjusting = adjustActive && !adjustRankSeen;
+                            printf("[AudioPreload] Manual organ load detected: %S (index=%d)%s. Cancelling and rerouting through deferred preload flow.\n",
+                                installedNames[iidx].c_str(), iidx + 1,
+                                rerouteAdjusting ? " [adjusting rank options]" : "");
                             g_pendingManualRerouteInstalledOrganIndex.store(iidx + 1);
                             PostMessageW(hWnd, WM_KEYDOWN, VK_RETURN, 0);
                             PostMessageW(hWnd, WM_KEYUP, VK_RETURN, 0);
@@ -2129,6 +2910,8 @@ namespace
                         }
                         else
                         {
+                            if (rankOptionsConfirmed && !g_pendingOrganLoad.load())
+                                printf("[AdjustLoad] Rank options confirmed: manual load accepted without reroute.\n");
                             printf("[OrganLoadingWatch] MATCH InstalledOrgan %d: %S\n",
                                 iidx + 1, installedNames[iidx].c_str());
 
@@ -2169,21 +2952,32 @@ namespace
                                 if (rerouteIndex > 0)
                                 {
                                     // Transient cancel before requeue: do not reset switch visuals
-                                    SendUnloadOrganMidiMessage(false);
+                                    resetCancelledLoad(true);
                                     printf("[OrganLoadingWatch] Cancel notification sent (requeue follows)\n");
                                     printf("[AudioPreload] Fallback cancel confirmed. Requeueing installed organ %d via deferred preload flow.\n", rerouteIndex);
-                                    EnqueueLoadInstalledOrgan(rerouteIndex);
+                                    EnqueueLoadInstalledOrgan(rerouteIndex, rerouteAdjusting);
                                 }
                                 else
                                 {
-                                    // True cancel: reset switch visuals
-                                    SendUnloadOrganMidiMessage(true);
-                                    printf("[OrganLoadingWatch] Cancel notification sent (no requeue)\n");
+                                    // True cancel resets switch visuals, unless a new load was requested.
+                                    bool transient = g_organLoadRequestSeq.load() != loadSeqAtStart;
+                                    if (adjustActive && !transient)
+                                    {
+                                        adjustDeferredCancel = true;
+                                        adjustSeqAtDefer = loadSeqAtStart;
+                                        printf("[AdjustLoad] Loading window closed without an organ during an adjusting load: reset deferred to the end of the session.\n");
+                                    }
+                                    else
+                                    {
+                                        resetCancelledLoad(transient);
+                                        printf("[OrganLoadingWatch] Cancel notification sent (no requeue)\n");
+                                    }
                                 }
                             }
                             else
                             {
                                 g_pendingManualRerouteInstalledOrganIndex.store(0);
+                                endAdjustSession("organ loaded");
                                 // Organ fully loaded — restore saved switch states.
                                 // Wait briefly to ensure Hauptwerk is ready to receive CC.
                                 int loadedIdx = g_currentLoadedInstalledOrganIndex.load();
@@ -2196,6 +2990,7 @@ namespace
                                 std::wstring uid = GetInstalledOrganUniqueId(loadedIdx);
                                 if (!uid.empty())
                                 {
+                                    SaveLastLoadedOrgan(uid);
                                     int nMapped = BuildOrganStopMappings(uid);
                                     printf("[OrganLoadingWatch] BuildOrganStopMappings: %d stop(s) mapped.\n", nMapped);
                                     // Start the config-file watcher so that any stop assignment
@@ -2214,7 +3009,7 @@ namespace
                                 if (rerouteIndex > 0)
                                 {
                                     printf("[AudioPreload] Cancelled loading window is no longer visible. Requeueing installed organ %d via deferred preload flow.\n", rerouteIndex);
-                                    EnqueueLoadInstalledOrgan(rerouteIndex);
+                                    EnqueueLoadInstalledOrgan(rerouteIndex, rerouteAdjusting);
                                 }
                             }
                             else
@@ -2227,7 +3022,7 @@ namespace
                         titleExtracted = false;
                         cancelDetected = false;
                         reroutedManualLoad = false;
-                        cachePreservedThisLoad = false;
+                        rerouteAdjusting = false;
                     }
                 else
                 {
@@ -2235,6 +3030,7 @@ namespace
                     g_organLoadCancelled = false;
                     cancelDetected = false;
                     reroutedManualLoad = false;
+                    loadSeqAtStart = g_organLoadRequestSeq.load();
                 }
                 wasLoading = loading;
             }
@@ -2399,6 +3195,349 @@ namespace
         }
     }
 
+    // True when the accessible tree contains a control the user can interact with
+    // (button, edit field, list, check/radio box, combo).
+    static bool HasInteractiveAccessible(IAccessible* pAcc, int depth = 0)
+    {
+        if (!pAcc || depth > 5) return false;
+
+        long childCount = 0;
+        pAcc->get_accChildCount(&childCount);
+        if (childCount <= 0 || childCount > 200) return false;
+
+        std::vector<VARIANT> children(childCount);
+        for (auto& v : children) VariantInit(&v);
+        long obtained = 0;
+        if (FAILED(AccessibleChildren(pAcc, 0, childCount, children.data(), &obtained)))
+            return false;
+
+        bool found = false;
+        for (long i = 0; i < obtained; ++i)
+        {
+            if (!found)
+            {
+                IAccessible* target = pAcc;
+                IAccessible* pChild = nullptr;
+                VARIANT varId;
+                varId.vt = VT_I4;
+                varId.lVal = CHILDID_SELF;
+                if (children[i].vt == VT_DISPATCH && children[i].pdispVal)
+                {
+                    children[i].pdispVal->QueryInterface(IID_IAccessible, (void**)&pChild);
+                    target = pChild;
+                }
+                else if (children[i].vt == VT_I4)
+                {
+                    varId.lVal = children[i].lVal;
+                }
+                else
+                {
+                    target = nullptr;
+                }
+
+                if (target)
+                {
+                    VARIANT varRole;
+                    VariantInit(&varRole);
+                    target->get_accRole(varId, &varRole);
+                    long role = (varRole.vt == VT_I4) ? varRole.lVal : 0;
+                    VariantClear(&varRole);
+                    switch (role)
+                    {
+                    case ROLE_SYSTEM_PUSHBUTTON:
+                    case ROLE_SYSTEM_TEXT:
+                    case ROLE_SYSTEM_CHECKBUTTON:
+                    case ROLE_SYSTEM_RADIOBUTTON:
+                    case ROLE_SYSTEM_COMBOBOX:
+                    case ROLE_SYSTEM_LIST:
+                    case ROLE_SYSTEM_OUTLINE:
+                        found = true;
+                        break;
+                    default:
+                        break;
+                    }
+                    if (!found && pChild)
+                        found = HasInteractiveAccessible(pChild, depth + 1);
+                }
+                if (pChild)
+                    pChild->Release();
+            }
+            VariantClear(&children[i]);
+        }
+        return found;
+    }
+
+    // Hauptwerk shows a transient window titled "Hauptwerk" with "Please wait..."
+    // during organ load/unload. It is recognised by its text; as a fallback, after a
+    // few checks, any "Hauptwerk" window without interactive controls is accepted
+    // (real message boxes always have buttons and must stay visible).
+    static bool IsHauptwerkWaitWindow(HWND hwnd, int checks)
+    {
+        IAccessible* pAcc = nullptr;
+        if (FAILED(AccessibleObjectFromWindow(hwnd, OBJID_CLIENT, IID_IAccessible, (void**)&pAcc)) || !pAcc)
+            return false;
+
+        std::vector<std::wstring> texts;
+        CollectAccessibleText(pAcc, texts);
+        bool isWait = false;
+        for (auto t : texts)
+        {
+            for (auto& ch : t) ch = static_cast<wchar_t>(towlower(ch));
+            if (t.find(L"please wait") != std::wstring::npos) { isWait = true; break; }
+        }
+        if (!isWait && checks >= 3)
+            isWait = !HasInteractiveAccessible(pAcc);
+        pAcc->Release();
+        return isWait;
+    }
+
+    // While the Hauptwerk main window is hidden, its secondary windows whose title
+    // starts with one of kHideableTitles ("Loading organ", "Load organ ...") are
+    // parked off-screen, as is the transient "Hauptwerk" / "Please wait..." window
+    // (see IsHauptwerkWaitWindow). SW_HIDE is not used on purpose: the windows must stay
+    // "visible" for Windows, because the organ loading watcher relies on
+    // IsWindowVisible (load/cancel detection), the progress is read via IAccessible
+    // and Cancel is posted to the dialog. The automatic organ load (LoadOrganByName)
+    // also looks for a visible "Load organ" dialog; it selects via IAccessible and
+    // confirms with Enter, both independent of the window position. Parked windows
+    // are moved back to their original position as soon as the main window is shown.
+    // Interactive dialogs (message boxes, auto-detect, rank options) stay visible.
+    // Moves use SWP_ASYNCWINDOWPOS so this thread never blocks on a busy Hauptwerk
+    // GUI thread, and an out-of-context WinEvent hook (EVENT_OBJECT_SHOW) wakes the
+    // loop as soon as Hauptwerk shows a window instead of waiting for the next poll.
+    static void CALLBACK HauptwerkShowWinEventProc(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD)
+    {
+        // Nothing to do here: delivering the event wakes MsgWaitForMultipleObjects
+        // in HauptwerkDialogHideThread, which then rescans immediately.
+    }
+
+    // Organ menu pick detection for "Load organ, adjusting ...". Qt raises
+    // EVENT_OBJECT_FOCUS on the QPopup window for each highlighted menu item (mouse
+    // hover or keyboard) and EVENT_SYSTEM_MENUPOPUPEND when a menu closes, so the
+    // item highlighted when the menu closes is the picked one. A dismissal with the
+    // item highlighted is filtered out by OrganLoadingWatchThread, which confirms the
+    // pick only if a "Load organ" dialog follows.
+    static bool s_hwMenuAdjustingHighlighted = false; // HauptwerkDialogHideThread only
+
+    static void CALLBACK HauptwerkMenuWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
+        LONG idObject, LONG idChild, DWORD, DWORD)
+    {
+        if (event == EVENT_SYSTEM_MENUPOPUPSTART)
+        {
+            s_hwMenuAdjustingHighlighted = false;
+            return;
+        }
+        if (event == EVENT_SYSTEM_MENUPOPUPEND)
+        {
+            if (s_hwMenuAdjustingHighlighted)
+                g_adjustMenuPickTick.store(GetTickCount64());
+            return;
+        }
+        if (event != EVENT_OBJECT_FOCUS || !hwnd || idObject != OBJID_CLIENT || idChild <= 0)
+            return;
+        wchar_t cls[32] = {};
+        GetClassNameW(hwnd, cls, static_cast<int>(_countof(cls)));
+        if (wcscmp(cls, L"QPopup") != 0)
+            return;
+
+        bool adjusting = false;
+        IAccessible* acc = nullptr;
+        VARIANT child;
+        VariantInit(&child);
+        if (SUCCEEDED(AccessibleObjectFromEvent(hwnd, idObject, idChild, &acc, &child)) && acc)
+        {
+            BSTR name = nullptr;
+            if (SUCCEEDED(acc->get_accName(child, &name)) && name)
+            {
+                adjusting = (_wcsicmp(name, mLOAD_ORGAN_ADJUSTING_ITEM) == 0);
+                SysFreeString(name);
+            }
+            acc->Release();
+        }
+        VariantClear(&child);
+        s_hwMenuAdjustingHighlighted = adjusting;
+        if (!adjusting)
+            g_adjustMenuPickTick.store(0);
+    }
+
+    DWORD WINAPI HauptwerkDialogHideThread(LPVOID)
+    {
+        static const wchar_t* const kHideableTitles[] = { L"Loading organ", L"Load organ" };
+        struct Parked { HWND hwnd; RECT rc; };
+        struct WaitCheck { HWND hwnd; int checks; };
+        struct EnumCtx { DWORD pid; HWND main; std::vector<Parked>* parked; std::vector<HWND>* logged; std::vector<WaitCheck>* waitChecks; bool unloadPark; };
+        std::vector<Parked> parked;
+        std::vector<HWND> logged;
+        std::vector<WaitCheck> waitChecks;
+        HWINEVENTHOOK showHook = nullptr;
+        HWINEVENTHOOK menuPopupHook = nullptr;
+        HWINEVENTHOOK menuFocusHook = nullptr;
+        DWORD showHookPid = 0;
+
+        auto moveBack = [](const Parked& p) {
+            if (IsWindow(p.hwnd))
+                SetWindowPos(p.hwnd, nullptr, p.rc.left, p.rc.top, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        };
+
+        while (running)
+        {
+            // Wait up to 50 ms, waking immediately when a WinEvent is delivered.
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 50, QS_ALLINPUT);
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+            {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            HWND hwMain = g_hauptwerkMainWindow.load();
+            bool mainHidden = hwMain && IsWindow(hwMain) && !IsWindowVisible(hwMain);
+
+            DWORD hwPid = 0;
+            if (hwMain && IsWindow(hwMain))
+                GetWindowThreadProcessId(hwMain, &hwPid);
+            if (hwPid != showHookPid)
+            {
+                if (showHook)
+                    UnhookWinEvent(showHook);
+                if (menuPopupHook)
+                    UnhookWinEvent(menuPopupHook);
+                if (menuFocusHook)
+                    UnhookWinEvent(menuFocusHook);
+                showHook = hwPid ? SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr,
+                    HauptwerkShowWinEventProc, hwPid, 0, WINEVENT_OUTOFCONTEXT) : nullptr;
+                menuPopupHook = hwPid ? SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPEND, nullptr,
+                    HauptwerkMenuWinEventProc, hwPid, 0, WINEVENT_OUTOFCONTEXT) : nullptr;
+                menuFocusHook = hwPid ? SetWinEventHook(EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, nullptr,
+                    HauptwerkMenuWinEventProc, hwPid, 0, WINEVENT_OUTOFCONTEXT) : nullptr;
+                s_hwMenuAdjustingHighlighted = false;
+                showHookPid = hwPid;
+            }
+
+            // Release windows that were destroyed or hidden by Hauptwerk itself, so a
+            // reused dialog never reappears off-screen.
+            for (size_t i = 0; i < parked.size();)
+            {
+                if (!IsWindow(parked[i].hwnd) || !IsWindowVisible(parked[i].hwnd) || !mainHidden)
+                {
+                    moveBack(parked[i]);
+                    if (!mainHidden && IsWindow(parked[i].hwnd))
+                        printf("[HwHide] Hauptwerk main window visible: dialog restored (HWND=%p).\n", (void*)parked[i].hwnd);
+                    parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i));
+                }
+                else
+                    ++i;
+            }
+            if (!mainHidden)
+            {
+                logged.clear();
+                waitChecks.clear();
+                g_hwUnloadParkUntil.store(0);
+                continue;
+            }
+
+            for (size_t i = 0; i < waitChecks.size();)
+            {
+                if (!IsWindow(waitChecks[i].hwnd) || !IsWindowVisible(waitChecks[i].hwnd))
+                    waitChecks.erase(waitChecks.begin() + static_cast<std::ptrdiff_t>(i));
+                else
+                    ++i;
+            }
+
+            EnumCtx ctx{ 0, hwMain, &parked, &logged, &waitChecks,
+                         GetTickCount64() < g_hwUnloadParkUntil.load() };
+            GetWindowThreadProcessId(hwMain, &ctx.pid);
+            EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+                auto* c = reinterpret_cast<EnumCtx*>(lp);
+                DWORD pid = 0;
+                GetWindowThreadProcessId(hwnd, &pid);
+                if (pid != c->pid || hwnd == c->main || !IsWindowVisible(hwnd))
+                    return TRUE;
+                for (const auto& p : *c->parked)
+                    if (p.hwnd == hwnd) return TRUE;
+                wchar_t title[256] = {};
+                GetWindowTextW(hwnd, title, static_cast<int>(_countof(title)));
+                if (title[0] == L'\0')
+                    return TRUE;
+                bool hideable = false;
+                for (const wchar_t* t : kHideableTitles)
+                    if (_wcsnicmp(title, t, wcslen(t)) == 0) { hideable = true; break; }
+                if (!hideable && _wcsicmp(title, L"Hauptwerk") == 0 && c->unloadPark)
+                {
+                    // Bridge-initiated unload: this is the "Please wait..." window.
+                    hideable = true;
+                }
+                if (!hideable && _wcsicmp(title, L"Hauptwerk") == 0)
+                {
+                    bool alreadyLogged = false;
+                    for (HWND h : *c->logged)
+                        if (h == hwnd) { alreadyLogged = true; break; }
+                    if (!alreadyLogged)
+                    {
+                        WaitCheck* wc = nullptr;
+                        for (auto& w : *c->waitChecks)
+                            if (w.hwnd == hwnd) { wc = &w; break; }
+                        if (!wc)
+                        {
+                            c->waitChecks->push_back({ hwnd, 0 });
+                            wc = &c->waitChecks->back();
+                        }
+                        int checks = ++wc->checks;
+                        hideable = IsHauptwerkWaitWindow(hwnd, checks);
+                        if (hideable || checks >= 10)
+                        {
+                            for (size_t i = 0; i < c->waitChecks->size(); ++i)
+                                if ((*c->waitChecks)[i].hwnd == hwnd)
+                                {
+                                    c->waitChecks->erase(c->waitChecks->begin() + static_cast<std::ptrdiff_t>(i));
+                                    break;
+                                }
+                        }
+                        else
+                        {
+                            // Not decided yet: Qt may still be populating the window.
+                            return TRUE;
+                        }
+                    }
+                }
+                if (!hideable)
+                {
+                    bool seen = false;
+                    for (HWND h : *c->logged)
+                        if (h == hwnd) { seen = true; break; }
+                    if (!seen)
+                    {
+                        c->logged->push_back(hwnd);
+                        printf("[HwHide] Hauptwerk window left visible: '%S' (HWND=%p).\n", title, (void*)hwnd);
+                    }
+                    return TRUE;
+                }
+                RECT rc{};
+                if (!GetWindowRect(hwnd, &rc))
+                    return TRUE;
+                // Park just left of the whole virtual desktop, same height.
+                int x = GetSystemMetrics(SM_XVIRTUALSCREEN) - (rc.right - rc.left) - 200;
+                SetWindowPos(hwnd, nullptr, x, rc.top, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+                c->parked->push_back({ hwnd, rc });
+                printf("[HwHide] Hauptwerk main window hidden: '%S' moved off-screen (HWND=%p)%s.\n",
+                       title, (void*)hwnd, c->unloadPark ? " [unload]" : "");
+                return TRUE;
+            }, reinterpret_cast<LPARAM>(&ctx));
+        }
+
+        if (showHook)
+            UnhookWinEvent(showHook);
+        if (menuPopupHook)
+            UnhookWinEvent(menuPopupHook);
+        if (menuFocusHook)
+            UnhookWinEvent(menuFocusHook);
+        for (const auto& p : parked)
+            moveBack(p);
+        return 0;
+    }
+
     void StartHauptwerkTitleMonitor()
     {
         if (g_hauptwerkTitleMonitorThread)
@@ -2430,6 +3569,23 @@ namespace
         {
             g_organLoadingWatchThread = CreateThread(nullptr, 0, OrganLoadingWatchThread, nullptr, 0, nullptr);
         }
+
+        if (g_hauptwerkDialogHideThread)
+        {
+            DWORD exitCode = 0;
+            if (GetExitCodeThread(g_hauptwerkDialogHideThread, &exitCode) && exitCode != STILL_ACTIVE)
+            {
+                CloseHandle(g_hauptwerkDialogHideThread);
+                g_hauptwerkDialogHideThread = nullptr;
+            }
+        }
+
+        if (!g_hauptwerkDialogHideThread)
+        {
+            g_hauptwerkDialogHideThread = CreateThread(nullptr, 0, HauptwerkDialogHideThread, nullptr, 0, nullptr);
+        }
+
+        EnsureTrayLoadIndicatorThread();
     }
 
 	bool OpenMidiDevice(UINT devIndex)
@@ -2678,7 +3834,7 @@ bool SendMidiOutSysex(const unsigned char* data, int len)
     return ok;
 }
 
-void EnqueueLoadInstalledOrgan(int index)
+void EnqueueLoadInstalledOrgan(int index, bool adjusting)
 {
     if (index < 1 || index > 127) return;
     if (g_isLoadingOrgan)
@@ -2691,13 +3847,30 @@ void EnqueueLoadInstalledOrgan(int index)
         }
     }
     g_pendingOrganLoad = true;
+    ++g_organLoadRequestSeq;
+    g_pendingInstalledOrganAdjusting.store(adjusting);
     g_pendingInstalledOrganIndex.store(index);
+    EnsureTrayLoadIndicatorThread();
     g_deferredCmdQueue.TryEnqueue(DeferredCmd::LoadInstalledOrgan);
 }
 
 void EnqueueUnloadOrgan()
 {
     g_deferredCmdQueue.TryEnqueue(DeferredCmd::LoadFavoriteOrgan0);
+}
+
+// No load sequence increment here, so OrganLoadingWatchThread treats it as a
+// true cancel and resets everything like an unload.
+bool CancelOrganLoad()
+{
+    if (!g_isLoadingOrgan)
+        return false;
+    HWND hLoadingWnd = FindWindowW(nullptr, L"Loading organ");
+    if (!hLoadingWnd)
+        return false;
+    PostMessageW(hLoadingWnd, WM_KEYDOWN, VK_RETURN, 0);
+    PostMessageW(hLoadingWnd, WM_KEYUP, VK_RETURN, 0);
+    return true;
 }
 
 void EnqueueToggleBidule()
@@ -4769,6 +5942,7 @@ void CALLBACK MidiInProc(
 				}
 			}
 			g_pendingOrganLoad = true;
+			++g_organLoadRequestSeq;
 			SendUnloadOrganMidiMessage(false);
 			EnqueueMidiOutMessage(CC_ch16 | (BF_0x50 << 8) | (static_cast<DWORD>(organIdx) << 16));
 			DeferredCmd organCmd = static_cast<DeferredCmd>(
@@ -4793,6 +5967,7 @@ void CALLBACK MidiInProc(
 				}
 			}
 			g_pendingOrganLoad = true;
+			++g_organLoadRequestSeq;
 			EnqueueMidiOutMessage(CC_ch16 | (BF_0x51 << 8) | (0 << 16));
 			EnqueueMidiOutMessage(CC_ch16 | (BF_0x51 << 8) | (static_cast<DWORD>(organIdx) << 16));
 			g_pendingInstalledOrganIndex.store(organIdx);

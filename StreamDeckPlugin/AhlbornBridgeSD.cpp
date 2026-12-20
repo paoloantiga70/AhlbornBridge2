@@ -339,6 +339,32 @@ static std::vector<OrganEntry> g_organs;
 static std::mutex g_switchesMutex;
 static std::vector<SwitchEntry> g_switches;
 
+// Organ/preset panel on the AhlbornBridge XL dials (Hauptwerk ready, no organ
+// loaded): the organ chosen with a short key press (default: the last organ
+// loaded) and its Hauptwerk cache presets. Rotating a dial browses the presets,
+// pressing it loads the organ with the selected preset.
+// g_presetPanelMutex is a leaf lock: never take another lock while holding it.
+struct PresetEntry
+{
+    int number = 0;
+    std::string name;
+};
+static std::mutex g_presetPanelMutex;
+static int g_panelOrganIndex = 0;        // organ picked by the user (0 = last organ loaded)
+static int g_lastOrganIndex = 0;         // last organ loaded, from the bridge state
+static int g_presetsOrganIndex = 0;      // organ that g_presets belongs to
+static int g_presetsCurrent = 0;         // preset in use for that organ
+static std::vector<PresetEntry> g_presets;
+static int g_presetSelPos = -1;          // browsed position in g_presets (-1 = preset in use)
+static std::string g_presetPanelNote;    // transient message ("LOADING...", errors)
+static bool g_presetPanelNoteError = false;
+static ULONGLONG g_presetPanelNoteTick = 0;
+static int g_presetsRequestedFor = 0;
+static ULONGLONG g_presetsRequestTick = 0;
+static std::atomic<unsigned> g_presetSelGen{ 0 };
+constexpr ULONGLONG kPresetSelTimeoutMs = 10000;
+constexpr ULONGLONG kPresetNoteMs = 8000;
+
 // Remember switch ON/OFF state mirrored from bridge authoritative messages.
 static std::mutex g_switchStateMutex;
 static std::map<int, bool> g_currentSwitchStateByIndex;
@@ -381,18 +407,27 @@ struct KeyHoldInfo
     ULONGLONG downTick = 0;
     int organIndex = 0;
     bool longTriggered = false;
+    ULONGLONG holdMs = 1000;
 };
 static std::mutex g_keyDownMutex;
 static std::map<std::string, KeyHoldInfo> g_keyDownTickByContext;
 
 // Hold time required on an organ key to load/unload the organ.
 constexpr ULONGLONG kOrganHoldMs = 1000;
+// Shorter hold time on the key of the organ being loaded to cancel the load.
+constexpr ULONGLONG kCancelLoadHoldMs = 600;
 
 // Organ whose unload was just requested by a hold. Its key shows "UNLOADING"
 // until the bridge reports it unloaded (or the timeout expires).
 constexpr ULONGLONG kUnloadPendingTimeoutMs = 15000;
 static std::atomic<int> g_unloadPendingIndex{ 0 };
 static std::atomic<ULONGLONG> g_unloadPendingTick{ 0 };
+
+// Organ whose loading was just cancelled by a hold. Its key shows
+// "CANCELLING" until the bridge reports the load gone (or the timeout expires).
+constexpr ULONGLONG kCancelPendingTimeoutMs = 5000;
+static std::atomic<int> g_cancelPendingIndex{ 0 };
+static std::atomic<ULONGLONG> g_cancelPendingTick{ 0 };
 
 // Returns the hold progress (0..100, in 5% steps) of the given organ while one
 // of its keys is held down and has not fired yet, or -1 when it is not being
@@ -409,7 +444,8 @@ static int GetOrganHoldProgress(int organIndex)
         if (hold.organIndex != organIndex || hold.longTriggered)
             continue;
         ULONGLONG held = GetTickCount64() - hold.downTick;
-        int pct = static_cast<int>((held * 100ULL) / kOrganHoldMs);
+        const ULONGLONG holdMs = hold.holdMs > 0 ? hold.holdMs : kOrganHoldMs;
+        int pct = static_cast<int>((held * 100ULL) / holdMs);
         if (pct > 100) pct = 100;
         pct = (pct / 5) * 5;
         if (pct > best) best = pct;
@@ -421,6 +457,12 @@ static bool IsUnloadPending(int organIndex)
 {
     return organIndex > 0 && g_unloadPendingIndex.load() == organIndex &&
            (GetTickCount64() - g_unloadPendingTick.load()) < kUnloadPendingTimeoutMs;
+}
+
+static bool IsCancelPending(int organIndex)
+{
+    return organIndex > 0 && g_cancelPendingIndex.load() == organIndex &&
+           (GetTickCount64() - g_cancelPendingTick.load()) < kCancelPendingTimeoutMs;
 }
 
 // ─── Simple JSON helpers ────────────────────────────────────────────────
@@ -1051,7 +1093,7 @@ static std::string BuildLevelMeterSvg(float level, float dB, const std::string& 
 static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vstLink, bool consoleConnected, bool hauptwerkRunning,
                                   bool loadingActive = false, int loadingProgress = 0, bool requestActive = false, bool requestBlinkOn = true,
                                   bool altiverbUiOpen = false, int audioClipping = 0, bool clipBlinkOn = false, bool clipLatched = false,
-                                  int holdProgress = -1, bool unloadPending = false)
+                                  int holdProgress = -1, bool unloadPending = false, bool panelSelected = false)
 {
     const bool isEmpty = (title == "Empty");
     const bool isOffline = (title == "Disconnected.");
@@ -1075,20 +1117,22 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
     if (loadingProgress > 100) loadingProgress = 100;
 
     // Hold feedback: while an organ key is held down, mark the pressed key and
-    // show how much of the hold time has elapsed before the load/unload fires
-    // (green = load, orange = unload). After an unload fires, keep the key
-    // marked as UNLOADING until the organ is actually gone. Red is reserved for
-    // offline, console-connected borders and audio clipping.
-    const bool isHold = holdProgress >= 0 && !isEmpty && !isOffline && !isLoading && !isRequest;
+    // show how much of the hold time has elapsed before the load/unload/cancel
+    // fires (green = load, orange = unload or cancel loading). After an unload
+    // or cancel fires, keep the key marked as UNLOADING/CANCELLING until the
+    // bridge confirms it. Red is reserved for offline, console-connected
+    // borders and audio clipping.
+    const bool isHold = holdProgress >= 0 && !isEmpty && !isOffline && !isRequest;
     const bool isUnloading = !isHold && unloadPending && loaded;
-    const bool isHoldVisual = isHold || isUnloading;
-    const std::string holdAccent = loaded ? "#ff9b1f" : "#39d353";
+    const bool isCancelling = !isHold && unloadPending && isLoading;
+    const bool isHoldVisual = isHold || isUnloading || isCancelling;
+    const std::string holdAccent = (loaded || isLoading) ? "#ff9b1f" : "#39d353";
     if (isHoldVisual)
     {
         frameColor = holdAccent;
         outerBorderColor = isHold ? "#ffffff" : holdAccent;
         badgeBorderColor = holdAccent;
-        badgeText = isUnloading ? "UNLOADING" : loaded ? "HOLD: UNLOAD" : "HOLD: LOAD";
+        badgeText = isUnloading ? "UNLOADING" : isCancelling ? "CANCELLING" : isLoading ? "HOLD: CANCEL" : loaded ? "HOLD: UNLOAD" : "HOLD: LOAD";
         badgeFill = "#0f1115";
         titleColor = "#ffffff";
         shadowColor = "#000000";
@@ -1100,6 +1144,15 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
     }
     // Hold and loading share the same visual: the key fills from the bottom.
     const bool isFillVisual = isHoldVisual || isLoading;
+    // Organ shown on the XL organ/preset panel: same READY colours, SELECTED badge
+    // and an amber inner ring.
+    const bool isPanelSelected = panelSelected && isReadyYellow && !isHoldVisual;
+    if (isPanelSelected)
+    {
+        badgeText = "SELECTED";
+        frameColor = "#ffffff";
+        badgeFill = "#8a6d00";
+    }
     const bool hasPhoto = !bgImage.empty() && !isOffline && !isEmpty && !isConnectedIdle;
 
     std::string svg = "<svg width='144' height='144' xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'>";
@@ -1120,16 +1173,18 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
     {
         // Darken the key, then fill it from the bottom with the hold or the
         // organ loading progress.
-        int pct = isLoading ? loadingProgress : isUnloading ? 100 : (holdProgress > 100 ? 100 : holdProgress);
+        int pct = isHold ? (holdProgress > 100 ? 100 : holdProgress) : (isUnloading || isCancelling) ? 100 : loadingProgress;
         int fillHeight = (130 * pct) / 100;
-        const std::string fillColor = isLoading ? "#ffd33d" : holdAccent;
+        const std::string fillColor = isHoldVisual ? holdAccent : "#ffd33d";
         svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='#000000' fill-opacity='0.5'/>";
         if (fillHeight > 0)
             svg += "<rect x='7' y='" + std::to_string(137 - fillHeight) + "' width='130' height='" + std::to_string(fillHeight) +
-                   "' fill='" + fillColor + "' fill-opacity='" + (isLoading ? "0.45" : "0.55") + "'/>";
+                   "' fill='" + fillColor + "' fill-opacity='" + (isHoldVisual ? "0.55" : "0.45") + "'/>";
     }
 
     svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='none' stroke='" + outerBorderColor + "' stroke-width='" + (isHoldVisual ? "6" : "3") + "'/>";
+    if (isPanelSelected)
+        svg += "<rect x='9' y='9' width='126' height='126' rx='9' fill='none' stroke='#f2c230' stroke-width='4'/>";
     svg += "<rect x='14' y='12' width='116' height='24' rx='8' fill='" + badgeFill + "' stroke='" + badgeBorderColor + "' stroke-width='1.5'/>";
     svg += "<text x='72' y='29' font-family='Arial' font-size='12' fill='" + frameColor + "' text-anchor='middle' font-weight='bold' letter-spacing='" + (isHold ? "0" : "1") + "'>" + badgeText + "</text>";
     if (isLoading)
@@ -1138,6 +1193,14 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
         std::string pctText = std::to_string(loadingProgress) + "%";
         svg += "<text x='15' y='135' font-family='Arial' font-size='20' fill='#000000' font-weight='bold'>" + pctText + "</text>";
         svg += "<text x='14' y='134' font-family='Arial' font-size='20' fill='#ffffff' font-weight='bold'>" + pctText + "</text>";
+
+        if (!isHoldVisual)
+        {
+            // Hint: hold this key to cancel the load.
+            svg += "<rect x='78' y='114' width='58' height='22' rx='6' fill='#0f1115' fill-opacity='0.8' stroke='#ff9b1f' stroke-width='1.5'/>";
+            svg += "<text x='84' y='130' font-family='Arial' font-size='12' fill='#ff9b1f' font-weight='bold'>HOLD</text>";
+            svg += "<path d='M118 120 L128 130 M128 120 L118 130' stroke='#ff9b1f' stroke-width='2.5' stroke-linecap='round'/>";
+        }
     }
 
     std::string titleForRender = isOffline ? "" : title;
@@ -1692,13 +1755,33 @@ static std::string HwSvgOpen()
            "<rect width='200' height='100' fill='#141518'/>";
 }
 
+// Same as HwSvgOpen, with a vertical gradient tinted by the accent color.
+static std::string HwSvgOpenTinted(const std::string& color)
+{
+    return "<svg width='200' height='100' xmlns='http://www.w3.org/2000/svg'>"
+           "<defs><linearGradient id='bg' x1='0' y1='0' x2='0' y2='1'>"
+           "<stop offset='0' stop-color='" + color + "' stop-opacity='0.30'/>"
+           "<stop offset='0.65' stop-color='" + color + "' stop-opacity='0.08'/>"
+           "<stop offset='1' stop-color='" + color + "' stop-opacity='0'/>"
+           "</linearGradient></defs>"
+           "<rect width='200' height='100' fill='#141518'/>"
+           "<rect width='200' height='100' fill='url(#bg)'/>";
+}
+
+// Two-line display caption shared by the Hauptwerk audio displays: line 1
+// bold with the accent word, line 2 as a subtitle.
+static std::string HwCaption(const std::string& lead, const std::string& accent, const std::string& color, const std::string& sub)
+{
+    return "<text x='12' y='19' font-family='Arial' font-size='16' font-weight='bold' fill='#e6edf3'>" + lead +
+           " <tspan fill='" + color + "'>" + accent + "</tspan></text>"
+           "<text x='12' y='36' font-family='Arial' font-size='14' font-weight='bold' fill='#c9ced6'>" + sub + "</text>";
+}
+
 static std::string BuildHwMasterVolumeSvg(int vol)
 {
     std::string s = HwSvgOpen();
-    s += "<text x='12' y='20' font-family='Arial' font-size='12' font-weight='bold' fill='#8a8f98' letter-spacing='1'>MASTER</text>";
-    s += "<text x='12' y='33' font-family='Arial' font-size='11' fill='#c9ced6'>VOLUME</text>";
-    s += "<text x='190' y='20' font-family='Arial' font-size='11' fill='#8a8f98' text-anchor='end'>HAUPTWERK</text>";
-    s += "<text x='100' y='62' font-family='Arial' font-size='30' font-weight='bold' fill='#ffffff' text-anchor='middle'>" + std::to_string(vol) + "</text>";
+    s += HwCaption("MASTER", "VOLUME", "#21b07a", "HAUPTWERK");
+    s += "<text x='100' y='64' font-family='Arial' font-size='26' font-weight='bold' fill='#ffffff' text-anchor='middle'>" + std::to_string(vol) + "</text>";
     s += HwBar(12, 76, 176, 7, vol / 100.0f, "#21b07a", 8);
     return s + "</svg>";
 }
@@ -1706,14 +1789,12 @@ static std::string BuildHwMasterVolumeSvg(int vol)
 static std::string BuildHwMasterDbSvg(int dbTenths)
 {
     std::string s = HwSvgOpen();
-    s += "<text x='12' y='20' font-family='Arial' font-size='12' font-weight='bold' fill='#8a8f98' letter-spacing='1'>MASTER</text>";
-    s += "<text x='12' y='33' font-family='Arial' font-size='11' fill='#c9ced6'>DECIBEL</text>";
-    s += "<text x='190' y='20' font-family='Arial' font-size='11' fill='#8a8f98' text-anchor='end'>HAUPTWERK</text>";
+    s += HwCaption("MASTER", "DECIBEL", "#f2a33a", "HAUPTWERK");
     char vbuf[16];
     snprintf(vbuf, sizeof(vbuf), dbTenths > 0 ? "+%.1f" : "%.1f", dbTenths / 10.0);
     std::string val = vbuf;
-    s += "<text x='100' y='62' font-family='Arial' font-size='30' font-weight='bold' fill='#f2a33a' text-anchor='middle'>" + val + "</text>";
-    s += "<text x='160' y='62' font-family='Arial' font-size='14' fill='#c9ced6'>dB</text>";
+    s += "<text x='140' y='64' font-family='Arial' font-size='26' font-weight='bold' fill='#f2a33a' text-anchor='end'>" + val + "</text>";
+    s += "<text x='148' y='64' font-family='Arial' font-size='14' fill='#c9ced6'>dB</text>";
     // Centre-zero bar (-24 .. +24 dB).
     const int x = 12, y = 76, w = 176, h = 7;
     const float minDb = -24.0f, maxDb = 24.0f;
@@ -1735,10 +1816,10 @@ static std::string BuildHwMasterDbSvg(int dbTenths)
 // side: 0 = front (top speakers lit), 1 = side (left/right lit), 2 = rear (bottom lit).
 static std::string BuildHwAmplitudeSvg(const std::string& title, const std::string& color, bool known, float db, bool muted)
 {
-    std::string s = HwSvgOpen();
-    s += "<text x='12' y='20' font-family='Arial' font-size='13' font-weight='bold' fill='" + color + "' letter-spacing='1.5'>" + title + "</text>";
-    s += "<text x='12' y='33' font-family='Arial' font-size='11' fill='#c9ced6'>GAIN</text>";
-    s += "<text x='190' y='20' font-family='Arial' font-size='11' fill='#8a8f98' text-anchor='end'>VST ENGINE</text>";
+    std::string s = HwSvgOpenTinted(color);
+    // Two-line caption ("Speakers FRONT" / "Audio Level Out") so it is not
+    // mistaken for the DSP controls.
+    s += HwCaption("Speakers", title, color, "Audio Level Out");
     char vbuf[24];
     if (!known)
         snprintf(vbuf, sizeof(vbuf), "---");
@@ -1750,13 +1831,13 @@ static std::string BuildHwAmplitudeSvg(const std::string& title, const std::stri
     if (muted)
     {
         // Mute: big red MUTE
-        s += "<text x='100' y='56' font-family='Arial' font-size='28' font-weight='bold' fill='#d9342b' text-anchor='middle' letter-spacing='2'>MUTE</text>";
-        s += "<text x='100' y='70' font-family='Arial' font-size='11' fill='#6a6f78' text-anchor='middle'>" + std::string(vbuf) + " dB</text>";
+        s += "<text x='100' y='62' font-family='Arial' font-size='26' font-weight='bold' fill='#d9342b' text-anchor='middle' letter-spacing='2'>MUTE</text>";
+        s += "<text x='190' y='36' font-family='Arial' font-size='11' fill='#6a6f78' text-anchor='end'>" + std::string(vbuf) + " dB</text>";
     }
     else
     {
-        s += "<text x='140' y='62' font-family='Arial' font-size='28' font-weight='bold' fill='#ffffff' text-anchor='end'>" + std::string(vbuf) + "</text>";
-        s += "<text x='148' y='62' font-family='Arial' font-size='14' fill='#c9ced6'>dB</text>";
+        s += "<text x='140' y='64' font-family='Arial' font-size='26' font-weight='bold' fill='#ffffff' text-anchor='end'>" + std::string(vbuf) + "</text>";
+        s += "<text x='148' y='64' font-family='Arial' font-size='14' fill='#c9ced6'>dB</text>";
     }
     // Bar spans -30..+30 dB; 0 dB tick in the middle.
     s += HwBar(12, 76, 176, 7, known ? FrontGainDbToValue(db) : 0.0f, muted ? std::string("#5a5f66") : color, 4);
@@ -1839,16 +1920,16 @@ static std::string BuildHwOrganModeSvg(const std::string& organName, int mode)
         if (l2.size() > 25) l2 = l2.substr(0, 24) + "...";
     }
     if (l2.empty())
-        s += "<text x='100' y='29' font-family='Arial' font-size='13' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
+        s += "<text x='100' y='29' font-family='Arial' font-size='13' fill='#ffffff' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
     else
     {
-        s += "<text x='100' y='21' font-family='Arial' font-size='12' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
-        s += "<text x='100' y='37' font-family='Arial' font-size='12' fill='#e8c98a' text-anchor='middle'>" + XmlEscape(l2) + "</text>";
+        s += "<text x='100' y='21' font-family='Arial' font-size='12' fill='#ffffff' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
+        s += "<text x='100' y='37' font-family='Arial' font-size='12' fill='#ffffff' text-anchor='middle'>" + XmlEscape(l2) + "</text>";
     }
     (void)mode;
     std::string modeText = g_hwMain.load() == MAIN_HAUPTWERK ? CurrentSubName()
                                                              : MainModeName(g_hwMain.load()) + " - " + CurrentSubName();
-    s += "<text x='100' y='63' font-family='Arial' font-size='15' font-weight='bold' fill='#f5c518' text-anchor='middle'>" + modeText + "</text>";
+    s += "<text x='100' y='63' font-family='Arial' font-size='15' font-weight='bold' fill='#ffffff' text-anchor='middle'>" + modeText + "</text>";
 
     // MIDI activity LEDs: red = closed, yellow = open/idle, green = active.
     int st[3];
@@ -2005,6 +2086,411 @@ static std::map<std::string, std::string> g_hwLastSvgByContext;
 // encoder displays form one 1200x100 panel; each segment shows its slice.
 static std::map<std::string, int> g_statusDisplayByContext;
 
+static void UpdateAllHwDisplays();
+static void UpdateOrganButtons(int organIndex);
+
+// ─── Organ/preset panel (AhlbornBridge XL dials) ────────────────────────
+// Segments: 0-1 organ name, 2 previous preset, 3 selected preset, 4 next
+// preset, 5 position counter (its dial press keeps toggling the Hauptwerk window).
+
+static int PanelOrganIndexLocked()
+{
+    return g_panelOrganIndex > 0 ? g_panelOrganIndex : g_lastOrganIndex;
+}
+
+static int GetPanelOrganIndex()
+{
+    std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+    return PanelOrganIndexLocked();
+}
+
+static int CurrentPresetPosLocked()
+{
+    for (int i = 0; i < static_cast<int>(g_presets.size()); ++i)
+        if (g_presets[i].number == g_presetsCurrent)
+            return i;
+    return 0;
+}
+
+static std::string GetOrganNameByIndex(int organIndex)
+{
+    std::lock_guard<std::mutex> ol(g_organsMutex);
+    for (const auto& o : g_organs)
+        if (o.index == organIndex)
+            return o.name;
+    return {};
+}
+
+static bool IsAnyOrganLoading()
+{
+    if (g_realLoadingVisible.load() && g_realLoadingIndex.load() > 0)
+        return true;
+    std::vector<OrganEntry> organs;
+    {
+        std::lock_guard<std::mutex> ol(g_organsMutex);
+        organs = g_organs;
+    }
+    for (const auto& o : organs)
+        if (IsOrganLoading(o.index))
+            return true;
+    return false;
+}
+
+// True while the status dials show the organ/preset panel: Hauptwerk ready,
+// no organ loaded or loading, and a known organ to show.
+static bool IsPresetPanelVisible()
+{
+    if (!g_pipeConnected.load() || g_consoleBooting.load())
+        return false;
+    {
+        std::lock_guard<std::mutex> sl(g_stateMutex);
+        if (!g_hauptwerkRunning || g_loadedOrganIndex > 0)
+            return false;
+    }
+    int organ = GetPanelOrganIndex();
+    return organ > 0 && !GetOrganNameByIndex(organ).empty() && !IsAnyOrganLoading();
+}
+
+static void RequestPresets(int organIndex)
+{
+    if (organIndex <= 0)
+        return;
+    {
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        g_presetsRequestedFor = organIndex;
+        g_presetsRequestTick = GetTickCount64();
+    }
+    PipeSend("{\"type\":\"getPresets\",\"index\":" + std::to_string(organIndex) + "}");
+}
+
+// Requests the presets of the panel organ when they are missing, or always with force.
+static void EnsurePanelPresets(bool force)
+{
+    int organ = 0;
+    bool need = false;
+    {
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        organ = PanelOrganIndexLocked();
+        need = organ > 0 && (force || (g_presetsOrganIndex != organ &&
+               (g_presetsRequestedFor != organ || GetTickCount64() - g_presetsRequestTick > 3000)));
+    }
+    if (need)
+        RequestPresets(organ);
+}
+
+static void SelectPanelOrgan(int organIndex)
+{
+    int prev = 0;
+    {
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        prev = PanelOrganIndexLocked();
+        g_panelOrganIndex = organIndex;
+        g_presetSelPos = -1;
+        g_presetPanelNote.clear();
+        g_presetPanelNoteError = false;
+    }
+    ++g_presetSelGen;
+    Log("[SD] preset panel: organ %d selected (was %d)", organIndex, prev);
+    RequestPresets(organIndex);
+    if (prev > 0 && prev != organIndex)
+        UpdateOrganButtons(prev);
+    UpdateOrganButtons(organIndex);
+    UpdateAllHwDisplays();
+}
+
+// {"type":"presets","index":N,"current":c,"list":[{"number":n,"name":"..."},...]}
+static void ParsePresetList(const std::string& msg)
+{
+    int organ = JsonExtractInt(msg, "index");
+    int current = JsonExtractInt(msg, "current");
+    std::vector<PresetEntry> list;
+    std::string listStr = JsonExtractObject(msg, "list");
+    size_t pos = 0;
+    while (pos < listStr.size())
+    {
+        size_t objStart = listStr.find('{', pos);
+        if (objStart == std::string::npos) break;
+        size_t objEnd = listStr.find('}', objStart);
+        if (objEnd == std::string::npos) break;
+        std::string obj = listStr.substr(objStart, objEnd - objStart + 1);
+        PresetEntry e;
+        e.number = JsonExtractInt(obj, "number");
+        e.name = JsonExtractString(obj, "name");
+        if (e.number > 0)
+            list.push_back(e);
+        pos = objEnd + 1;
+    }
+    int count = static_cast<int>(list.size());
+    {
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        // Keep the preset the user is browsing when the same organ's list is refreshed.
+        int keepNumber = 0;
+        if (organ == g_presetsOrganIndex && g_presetSelPos >= 0 && g_presetSelPos < static_cast<int>(g_presets.size()))
+            keepNumber = g_presets[g_presetSelPos].number;
+        g_presetsOrganIndex = organ;
+        g_presetsCurrent = current;
+        g_presets = std::move(list);
+        g_presetSelPos = -1;
+        if (keepNumber > 0 && keepNumber != current)
+        {
+            for (int i = 0; i < static_cast<int>(g_presets.size()); ++i)
+                if (g_presets[i].number == keepNumber)
+                    g_presetSelPos = i;
+        }
+    }
+    Log("[Pipe] presets: organ %d, %d preset(s), current %d", organ, count, current);
+    UpdateAllHwDisplays();
+}
+
+static void StartPresetSelectionTimeout(unsigned gen)
+{
+    std::thread([gen]() {
+        Sleep(static_cast<DWORD>(kPresetSelTimeoutMs));
+        if (g_presetSelGen.load() != gen)
+            return;
+        {
+            std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+            g_presetSelPos = -1;
+        }
+        UpdateAllHwDisplays();
+    }).detach();
+}
+
+// Browses the presets by delta positions (no wrap-around at the ends).
+static void MovePresetSelection(int delta)
+{
+    {
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        int organ = PanelOrganIndexLocked();
+        if (organ <= 0 || g_presetsOrganIndex != organ || g_presets.empty())
+            return;
+        int pos = g_presetSelPos >= 0 ? g_presetSelPos : CurrentPresetPosLocked();
+        int next = pos + delta;
+        if (next < 0) next = 0;
+        if (next >= static_cast<int>(g_presets.size())) next = static_cast<int>(g_presets.size()) - 1;
+        g_presetSelPos = next;
+        if (g_presetPanelNoteError)
+            g_presetPanelNote.clear();
+    }
+    StartPresetSelectionTimeout(++g_presetSelGen);
+    UpdateAllHwDisplays();
+}
+
+static void ResetPresetSelection()
+{
+    {
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        g_presetSelPos = -1;
+    }
+    ++g_presetSelGen;
+    UpdateAllHwDisplays();
+}
+
+// Loads the panel organ with the selected preset (the bridge activates the
+// preset first when it is not the one in use).
+static void LoadPanelPreset()
+{
+    int organ = 0, preset = 0, current = 0;
+    {
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        organ = PanelOrganIndexLocked();
+        if (organ > 0 && g_presetsOrganIndex == organ && !g_presets.empty())
+        {
+            int pos = g_presetSelPos >= 0 ? g_presetSelPos : CurrentPresetPosLocked();
+            preset = g_presets[pos].number;
+            current = g_presetsCurrent;
+        }
+    }
+    if (organ <= 0 || IsOrganRequesting(organ))
+        return;
+    char note[64];
+    if (preset > 0 && preset != current)
+        snprintf(note, sizeof(note), "SWITCHING TO PRESET %02d...", preset);
+    else
+        snprintf(note, sizeof(note), "LOADING...");
+    {
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        g_presetPanelNote = note;
+        g_presetPanelNoteError = false;
+        g_presetPanelNoteTick = GetTickCount64();
+    }
+    ++g_presetSelGen;
+    Log("[SD] preset panel: load organ %d with preset %d (in use %d)", organ, preset, current);
+    StartOrganRequest(organ);
+    PipeSend("{\"type\":\"loadPreset\",\"index\":" + std::to_string(organ) +
+             ",\"preset\":" + std::to_string(preset) + "}");
+    UpdateAllHwDisplays();
+}
+
+static size_t Utf8Length(const std::string& s)
+{
+    size_t n = 0;
+    for (unsigned char c : s)
+        if ((c & 0xC0) != 0x80)
+            ++n;
+    return n;
+}
+
+// XML-escaped text cut to maxChars code points, with an ellipsis when cut.
+static std::string FitTextXml(const std::string& s, size_t maxChars)
+{
+    if (maxChars < 2 || Utf8Length(s) <= maxChars)
+        return XmlEscape(s);
+    size_t count = 0, cut = s.size();
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80)
+        {
+            if (count == maxChars - 1) { cut = i; break; }
+            ++count;
+        }
+    }
+    std::string t = s.substr(0, cut);
+    while (!t.empty() && t.back() == ' ')
+        t.pop_back();
+    return XmlEscape(t) + "&#8230;";
+}
+
+static std::string BuildPresetPanelSvg(int segment)
+{
+    int organ = 0, current = 0, selPos = -1;
+    bool havePresets = false;
+    std::vector<PresetEntry> presets;
+    std::string note;
+    bool noteError = false;
+    {
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        organ = PanelOrganIndexLocked();
+        havePresets = (g_presetsOrganIndex == organ);
+        if (havePresets)
+        {
+            presets = g_presets;
+            current = g_presetsCurrent;
+            selPos = g_presetSelPos;
+        }
+        if (!g_presetPanelNote.empty() && GetTickCount64() - g_presetPanelNoteTick < kPresetNoteMs)
+        {
+            note = g_presetPanelNote;
+            noteError = g_presetPanelNoteError;
+        }
+    }
+    std::string organName = GetOrganNameByIndex(organ);
+    const int n = static_cast<int>(presets.size());
+    int curPos = -1;
+    for (int i = 0; i < n; ++i)
+        if (presets[i].number == current)
+            curPos = i;
+    if (selPos < 0 || selPos >= n)
+        selPos = curPos >= 0 ? curPos : 0;
+    const bool pending = n > 0 && presets[selPos].number != current;
+    const char* amber = "#f2c230", *green = "#21b07a", *grey = "#8a929c", *red = "#e5393b";
+    const char* accent = pending ? amber : green;
+    const char* accentFill = pending ? "#2e2608" : "#0e2a1f";
+
+    char buf[1024];
+    std::string body = "<rect width='1200' height='100' fill='#0f1115'/>";
+
+    // Organ name (dials 1-2).
+    size_t nameLen = Utf8Length(organName);
+    int nameSize = nameLen <= 22 ? 26 : (nameLen <= 27 ? 22 : 18);
+    body += "<text x='24' y='24' font-family='Arial' font-size='12' font-weight='bold' fill='#8a929c' letter-spacing='1'>ORGAN</text>";
+    snprintf(buf, sizeof(buf), "<text x='24' y='58' font-family='Arial' font-size='%d' font-weight='bold' fill='#ffffff'>", nameSize);
+    body += buf + FitTextXml(organName, 33) + "</text>";
+    if (!note.empty())
+        snprintf(buf, sizeof(buf), "<text x='24' y='86' font-family='Arial' font-size='13' font-weight='bold' fill='%s'>%s</text>",
+                 noteError ? red : amber, FitTextXml(note, 40).c_str());
+    else
+        snprintf(buf, sizeof(buf), "<text x='24' y='86' font-family='Arial' font-size='13' font-weight='bold' fill='#8a929c'>%s</text>",
+                 n > 0 ? "TURN TO BROWSE &#183; PUSH TO LOAD" : "PUSH A DIAL TO LOAD");
+    body += buf;
+    for (int x : { 400, 1000 })
+    {
+        snprintf(buf, sizeof(buf), "<line x1='%d' y1='10' x2='%d' y2='90' stroke='#2a2f36' stroke-width='2'/>", x, x);
+        body += buf;
+    }
+
+    if (!havePresets || n == 0)
+    {
+        snprintf(buf, sizeof(buf),
+            "<text x='700' y='56' font-family='Arial' font-size='16' font-weight='bold' fill='#8a929c' text-anchor='middle'>%s</text>",
+            !havePresets ? "Reading presets..." : "No presets: the organ loads with its current settings");
+        body += buf;
+    }
+    else
+    {
+        // Previous, selected and next preset (dials 3-5).
+        for (int k = -1; k <= 1; ++k)
+        {
+            int p = selPos + k;
+            int x0 = 600 + k * 200;
+            if (k == 0)
+            {
+                snprintf(buf, sizeof(buf),
+                    "<rect x='%d' y='8' width='188' height='84' rx='10' fill='%s' stroke='%s' stroke-width='3'/>",
+                    x0 + 6, accentFill, accent);
+                body += buf;
+            }
+            if (p < 0 || p >= n)
+            {
+                snprintf(buf, sizeof(buf),
+                    "<text x='%d' y='60' font-family='Arial' font-size='24' font-weight='bold' fill='#3a3f46' text-anchor='middle'>&#8212;</text>",
+                    x0 + 100);
+                body += buf;
+                continue;
+            }
+            const PresetEntry& e = presets[p];
+            char numText[16];
+            snprintf(numText, sizeof(numText), "%02d", e.number);
+            std::string name = e.name.empty() ? std::string("Preset ") + numText : e.name;
+            size_t len = Utf8Length(name);
+            int nameFs = len <= 19 ? 15 : 13;
+            snprintf(buf, sizeof(buf),
+                "<text x='%d' y='48' font-family='Arial' font-size='30' font-weight='bold' fill='%s' text-anchor='middle'>%s</text>"
+                "<text x='%d' y='76' font-family='Arial' font-size='%d' font-weight='bold' fill='%s' text-anchor='middle'>",
+                x0 + 100, k == 0 ? accent : grey, numText,
+                x0 + 100, nameFs, k == 0 ? "#ffffff" : grey);
+            body += buf + FitTextXml(name, 23) + "</text>";
+            if (e.number == current)
+            {
+                if (k == 0)
+                    snprintf(buf, sizeof(buf),
+                        "<text x='%d' y='24' font-family='Arial' font-size='10' font-weight='bold' fill='%s' text-anchor='end'>IN USE</text>",
+                        x0 + 184, green);
+                else
+                    snprintf(buf, sizeof(buf), "<circle cx='%d' cy='22' r='5' fill='%s'/>", x0 + 24, green);
+                body += buf;
+            }
+        }
+    }
+
+    // Position counter (dial 6).
+    body += "<text x='1100' y='26' font-family='Arial' font-size='12' font-weight='bold' fill='#8a929c' text-anchor='middle' letter-spacing='1'>PRESET</text>";
+    if (n > 0)
+        snprintf(buf, sizeof(buf),
+            "<text x='1100' y='62' font-family='Arial' font-size='26' font-weight='bold' fill='#ffffff' text-anchor='middle'>%d <tspan fill='#8a929c' font-size='18'>/ %d</tspan></text>"
+            "<text x='1100' y='86' font-family='Arial' font-size='12' font-weight='bold' fill='%s' text-anchor='middle'>%s</text>",
+            selPos + 1, n, accent, pending ? "PUSH TO LOAD" : "IN USE");
+    else
+        snprintf(buf, sizeof(buf),
+            "<text x='1100' y='62' font-family='Arial' font-size='26' font-weight='bold' fill='#3a3f46' text-anchor='middle'>&#8212;</text>");
+    body += buf;
+    int wm = g_hwWindowMode.load();
+    if (wm == 1 || wm == 2)
+    {
+        snprintf(buf, sizeof(buf),
+            "<text x='1192' y='12' font-family='Arial' font-size='9' font-weight='bold' fill='#5c636c' text-anchor='end'>HW %s</text>",
+            wm == 1 ? "HIDDEN" : "VISIBLE");
+        body += buf;
+    }
+
+    if (segment < 0) segment = 0;
+    if (segment > 5) segment = 5;
+    snprintf(buf, sizeof(buf),
+        "<svg width='200' height='100' viewBox='%d 0 200 100' xmlns='http://www.w3.org/2000/svg'>",
+        segment * 200);
+    return std::string(buf) + body + "</svg>";
+}
+
 static std::string BuildStatusPanelSvg(int segment)
 {
     bool pipe = g_pipeConnected.load();
@@ -2025,9 +2511,10 @@ static std::string BuildStatusPanelSvg(int segment)
 
     struct Cell { const char* label; const char* value; const char* color; };
     const char* red = "#e5393b", *gray = "#7a828c", *yellow = "#f2c230", *green = "#21b07a";
+    const char* consoleLabel = "CONSOLE <tspan font-size='13' fill='#e6edf3'>&#183; AHLBORN SL 250</tspan>";
     Cell cells[3] = {
         { "BRIDGE",    pipe ? "CONNECTED" : "OFFLINE",         pipe ? green : red },
-        { "CONSOLE",   !pipe ? "UNKNOWN" : (console ? "ON" : "OFF"), !pipe ? gray : (console ? green : red) },
+        { consoleLabel, !pipe ? "UNKNOWN" : (console ? "ON" : "OFF"), !pipe ? gray : (console ? green : red) },
         { "HAUPTWERK", !pipe ? "UNKNOWN" : (!hw ? "NOT RUNNING" : (loaded > 0 ? "ORGAN LOADED" : "READY")),
                        !pipe ? gray : (!hw ? gray : (loaded > 0 ? green : yellow)) },
     };
@@ -2039,7 +2526,7 @@ static std::string BuildStatusPanelSvg(int segment)
     if (booting)
     {
         // Same rhythm as the bridge tray icon while the console boots.
-        cells[1] = { "CONSOLE", "BOOTING...", blinkOn ? yellow : "#3a3f46" };
+        cells[1] = { consoleLabel, "BOOTING...", blinkOn ? yellow : "#3a3f46" };
         cells[2] = { "HAUPTWERK", "STARTING...", blinkOn ? yellow : "#3a3f46" };
     }
     // Hauptwerk window mode badge next to the HAUPTWERK label.
@@ -2100,8 +2587,13 @@ static std::string BuildStatusPanelSvg(int segment)
                 loadingPct, barW);
             body += buf;
             body += "<text x='140' y='34' font-family='Arial' font-size='22' font-weight='bold' fill='#ffffff'>" + XmlEscape(name) + "</text>";
+            body += "<text x='600' y='95' font-family='Arial' font-size='15' font-weight='bold' fill='#ff9b1f' text-anchor='middle'>Hold the organ key to cancel loading</text>";
         }
     }
+
+    // Hauptwerk ready with no organ: the dials become the organ/preset panel.
+    if (loadingIdx <= 0 && pipe && hw && loaded <= 0 && !booting && IsPresetPanelVisible())
+        return BuildPresetPanelSvg(segment);
 
     for (int i = 0; i < 3 && loadingIdx <= 0; ++i)
     {
@@ -2251,6 +2743,8 @@ static void UpdateAllButtons()
     Log("[UpdateAllButtons] visibleButtons=%d  loadedOrganIndex=%d",
         (int)g_visibleButtons.size(), loaded);
 
+    const int panelOrgan = (g_pipeConnected.load() && hauptwerkRunning && loaded <= 0) ? GetPanelOrganIndex() : 0;
+
     for (auto& [ctx, info] : g_visibleButtons)
     {
         // IR church buttons render a static thumbnail set in willAppear; skip them.
@@ -2329,12 +2823,13 @@ static void UpdateAllButtons()
         bool forceRequestVisual = (!isSwitchAction && !isActiveSensingAction) && (st == 1) && loadedUsesVstLink && g_biduleSplashActive && biduleBlinkPhase;
         bool isOrganAction = !isSwitchAction && !isActiveSensingAction;
         int holdProgress = isOrganAction ? GetOrganHoldProgress(effectiveOrganIndex) : -1;
-        bool unloadPending = isOrganAction && (st == 1) && IsUnloadPending(effectiveOrganIndex);
+        bool unloadPending = isOrganAction && (((st == 1) && IsUnloadPending(effectiveOrganIndex)) ||
+                                               (isLoading && IsCancelPending(effectiveOrganIndex)));
         std::string svg = isActiveSensingAction
             ? BuildConsolePowerButtonSvg(title, st == 1)
             : (isSwitchAction
                 ? BuildSwitchButtonSvg(title, st == 1, switchChannel)
-                : BuildButtonSvg(title, st == 1, st == 1 && loadedUsesVstLink, consoleConnected, hauptwerkRunning, isLoading, loadingProgress, isRequest || forceRequestVisual, requestBlinkOn, (st == 1 && loadedUsesVstLink && altiverbUiOpen), g_audioClipping.load(), requestBlinkOn, IsClipLatched(effectiveOrganIndex), holdProgress, unloadPending));
+                : BuildButtonSvg(title, st == 1, st == 1 && loadedUsesVstLink, consoleConnected, hauptwerkRunning, isLoading, loadingProgress, isRequest || forceRequestVisual, requestBlinkOn, (st == 1 && loadedUsesVstLink && altiverbUiOpen), g_audioClipping.load(), requestBlinkOn, IsClipLatched(effectiveOrganIndex), holdProgress, unloadPending, isOrganAction && panelOrgan > 0 && effectiveOrganIndex == panelOrgan));
         if (svg != info.lastSvg)
         {
             SdSetImage(ctx, svg, 0);
@@ -2460,12 +2955,15 @@ static void UpdateButtonForContext(const std::string& context, int organIndex)
     bool requestBlinkState = forceRequestVisual ? biduleBlinkPhase : requestBlinkOn;
     bool isOrganAction = !isSwitchAction && !isActiveSensingAction;
     int holdProgress = isOrganAction ? GetOrganHoldProgress(organIndex) : -1;
-    bool unloadPending = isOrganAction && isLoaded && IsUnloadPending(organIndex);
+    bool unloadPending = isOrganAction && ((isLoaded && IsUnloadPending(organIndex)) ||
+                                           (isLoading && IsCancelPending(organIndex)));
+    bool panelSelected = isOrganAction && organIndex > 0 && g_pipeConnected.load() && hauptwerkRunning && loaded <= 0 &&
+                         organIndex == GetPanelOrganIndex();
     std::string svg = isActiveSensingAction
         ? BuildConsolePowerButtonSvg(title, isLoaded)
         : (isSwitchAction
             ? BuildSwitchButtonSvg(title, isLoaded, switchChannel)
-            : BuildButtonSvg(title, isLoaded, isLoaded && loadedUsesVstLink, consoleConnected, hauptwerkRunning, isLoading, loadingProgress, isRequest || forceRequestVisual, requestBlinkState, (isLoaded && loadedUsesVstLink && altiverbUiOpen), g_audioClipping.load(), requestBlinkState, IsClipLatched(organIndex), holdProgress, unloadPending));
+            : BuildButtonSvg(title, isLoaded, isLoaded && loadedUsesVstLink, consoleConnected, hauptwerkRunning, isLoading, loadingProgress, isRequest || forceRequestVisual, requestBlinkState, (isLoaded && loadedUsesVstLink && altiverbUiOpen), g_audioClipping.load(), requestBlinkState, IsClipLatched(organIndex), holdProgress, unloadPending, panelSelected));
     int newState = isLoaded ? 1 : 0;
     {
         std::lock_guard<std::mutex> lk(g_buttonsMutex);
@@ -2780,7 +3278,28 @@ static void HandlePipeMessage(const std::string& msg)
 {
     if (msg.find("\"state\"") == std::string::npos && msg.find("\"level") == std::string::npos)
         Log("[Pipe] HandlePipeMessage: %.200s", msg.c_str());
-    if (msg.find("\"organs\"") != std::string::npos && msg.find("\"list\"") != std::string::npos)
+    if (msg.find("\"type\":\"presets\"") != std::string::npos)
+    {
+        ParsePresetList(msg);
+    }
+    else if (msg.find("\"type\":\"presetLoad\"") != std::string::npos)
+    {
+        int organ = JsonExtractInt(msg, "index");
+        if (!JsonExtractBool(msg, "ok", false))
+        {
+            std::string err = JsonExtractString(msg, "error");
+            {
+                std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+                g_presetPanelNote = "NOT LOADED: " + (err.empty() ? std::string("error") : err);
+                g_presetPanelNoteError = true;
+                g_presetPanelNoteTick = GetTickCount64();
+            }
+            Log("[Pipe] presetLoad failed for organ %d: %s", organ, err.c_str());
+            StopOrganRequest(organ);
+            UpdateAllHwDisplays();
+        }
+    }
+    else if (msg.find("\"organs\"") != std::string::npos && msg.find("\"list\"") != std::string::npos)
     {
         ParseOrganList(msg);
     }
@@ -3091,6 +3610,9 @@ static void HandlePipeMessage(const std::string& msg)
         }
         if (g_unloadPendingIndex.load() != 0 && g_unloadPendingIndex.load() != loaded)
             g_unloadPendingIndex = 0;
+        if (g_cancelPendingIndex.load() != 0 &&
+            (loaded > 0 || !loadingVisible || loadingIndex != g_cancelPendingIndex.load()))
+            g_cancelPendingIndex = 0;
         if (loaded > 0)
         {
             g_realLoadingIndex = 0;
@@ -3143,6 +3665,26 @@ static void HandlePipeMessage(const std::string& msg)
         }
         if (previousLoaded > 0 && previousLoaded != loaded)
             CompleteOrganLoadingProgress(previousLoaded);
+
+        // Organ/preset panel: default organ = last organ loaded; an organ load
+        // ends the user's pick, an unload refreshes the presets (the preset in
+        // use may have changed during the session).
+        if (msg.find("\"lastOrganIndex\"") != std::string::npos)
+        {
+            int lastOrgan = JsonExtractInt(msg, "lastOrganIndex");
+            std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+            g_lastOrganIndex = lastOrgan;
+        }
+        if (loaded > 0 && previousLoaded <= 0)
+        {
+            std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+            g_panelOrganIndex = 0;
+            g_presetSelPos = -1;
+            g_presetPanelNote.clear();
+            g_presetPanelNoteError = false;
+        }
+        if (loaded <= 0 && hauptwerkRunning)
+            EnsurePanelPresets(previousLoaded > 0);
 
         // Switch the Stream Deck profile on organ load/unload transitions.
         if (loaded > 0 && previousLoaded <= 0)
@@ -3303,6 +3845,16 @@ static void PipeReaderThread()
             g_realLoadingProgress = -1;
             g_realLoadingVisible = false;
             ClearOrganRequests();
+            {
+                std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+                g_panelOrganIndex = 0;
+                g_lastOrganIndex = 0;
+                g_presetsOrganIndex = 0;
+                g_presetsRequestedFor = 0;
+                g_presets.clear();
+                g_presetSelPos = -1;
+                g_presetPanelNote.clear();
+            }
             {
                 std::lock_guard<std::mutex> ll(g_loadingMutex);
                 g_loadingProgressByOrgan.clear();
@@ -4091,14 +4643,40 @@ static void HandleSdEvent(const std::string& json)
         // AhlbornBridge XL status panel: dial 5 press toggles the Hauptwerk main
         // window hidden/visible. Other dial events are consumed here so they never
         // reach the test gauge handler (which would overwrite the panel).
-        if (event == "dialDown")
+        // While the organ/preset panel is shown, rotating any dial browses the
+        // presets, pressing dials 0-4 loads the organ with the selected preset,
+        // and tapping the previous/next cell selects that preset.
+        int displayIndex = -1;
         {
-            int displayIndex = -1;
-            {
-                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
-                auto it = g_statusDisplayByContext.find(context);
-                if (it != g_statusDisplayByContext.end()) displayIndex = it->second;
-            }
+            std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+            auto it = g_statusDisplayByContext.find(context);
+            if (it != g_statusDisplayByContext.end()) displayIndex = it->second;
+        }
+        const bool presetPanel = IsPresetPanelVisible();
+        if (presetPanel && event == "dialRotate")
+        {
+            std::string payload = JsonExtractObject(json, "payload");
+            int ticks = JsonExtractInt(payload, "ticks");
+            if (ticks > 3) ticks = 3;
+            if (ticks < -3) ticks = -3;
+            if (ticks != 0)
+                MovePresetSelection(ticks);
+        }
+        else if (presetPanel && event == "touchTap")
+        {
+            if (displayIndex == 2)
+                MovePresetSelection(-1);
+            else if (displayIndex == 4)
+                MovePresetSelection(1);
+            else if (displayIndex == 0 || displayIndex == 1)
+                ResetPresetSelection();
+        }
+        else if (presetPanel && event == "dialDown" && displayIndex >= 0 && displayIndex <= 4)
+        {
+            LoadPanelPreset();
+        }
+        else if (event == "dialDown")
+        {
             int wm = g_hwWindowMode.load();
             if (displayIndex == 5 && g_pipeConnected.load() && wm != 0)
             {
@@ -4473,18 +5051,20 @@ static void HandleSdEvent(const std::string& json)
             else
             {
             ULONGLONG downTick = GetTickCount64();
+            const bool cancelMode = (organIndex != loaded) && IsOrganLoading(organIndex);
+            const ULONGLONG holdMs = cancelMode ? kCancelLoadHoldMs : kOrganHoldMs;
             {
                 std::lock_guard<std::mutex> kl(g_keyDownMutex);
-                g_keyDownTickByContext[context] = { downTick, organIndex, false };
+                g_keyDownTickByContext[context] = { downTick, organIndex, false, holdMs };
             }
-            Log("[SD] keyDown: organ button %d hold tracking started (ctx=%.40s, loaded=%d)",
-                organIndex, context.c_str(), loaded);
+            Log("[SD] keyDown: organ button %d hold tracking started (ctx=%.40s, loaded=%d, cancelMode=%d)",
+                organIndex, context.c_str(), loaded, (int)cancelMode);
 
             // Immediate visual feedback on this organ's key (on every device).
             UpdateOrganButtons(organIndex);
 
             std::string holdContext = context;
-            std::thread([holdContext, organIndex, downTick]() {
+            std::thread([holdContext, organIndex, downTick, cancelMode, holdMs]() {
                 // Animate the hold progress on the key until the threshold is
                 // reached or the key is released.
                 bool shouldTrigger = false;
@@ -4501,7 +5081,7 @@ static void HandleSdEvent(const std::string& json)
                             && !it->second.longTriggered)
                         {
                             stillHeld = true;
-                            if (GetTickCount64() - downTick >= kOrganHoldMs)
+                            if (GetTickCount64() - downTick >= holdMs)
                             {
                                 it->second.longTriggered = true;
                                 shouldTrigger = true;
@@ -4526,9 +5106,25 @@ static void HandleSdEvent(const std::string& json)
                     loadedNow = g_loadedOrganIndex;
                 }
 
-                if (organIndex == loadedNow && loadedNow > 0)
+                if (cancelMode)
                 {
-                    Log("[SD] hold threshold reached (%llu ms) on loaded organ %d -> unload organ", (unsigned long long)kOrganHoldMs, organIndex);
+                    // The press started on a loading organ: only ever cancel, so
+                    // a load that completes during the hold is not unloaded.
+                    if (organIndex != loadedNow && IsOrganLoading(organIndex))
+                    {
+                        Log("[SD] hold threshold reached (%llu ms) on loading organ %d -> cancel loading", (unsigned long long)holdMs, organIndex);
+                        g_cancelPendingTick = GetTickCount64();
+                        g_cancelPendingIndex = organIndex;
+                        PipeSend("{\"type\":\"cancelLoad\"}");
+                    }
+                    else
+                    {
+                        Log("[SD] hold threshold reached on organ %d but loading already ended -> no action", organIndex);
+                    }
+                }
+                else if (organIndex == loadedNow && loadedNow > 0)
+                {
+                    Log("[SD] hold threshold reached (%llu ms) on loaded organ %d -> unload organ", (unsigned long long)holdMs, organIndex);
                     g_freezeSwitchStateDuringUnload.store(true);
                     g_unloadPendingTick = GetTickCount64();
                     g_unloadPendingIndex = organIndex;
@@ -4536,7 +5132,7 @@ static void HandleSdEvent(const std::string& json)
                 }
                 else
                 {
-                    Log("[SD] hold threshold reached (%llu ms) on unloaded organ %d -> load organ", (unsigned long long)kOrganHoldMs, organIndex);
+                    Log("[SD] hold threshold reached (%llu ms) on unloaded organ %d -> load organ", (unsigned long long)holdMs, organIndex);
                     StartOrganRequest(organIndex);
                     PipeSend("{\"type\":\"load\",\"index\":" + std::to_string(organIndex) + "}");
                 }
@@ -4649,6 +5245,19 @@ static void HandleSdEvent(const std::string& json)
 
         if (organIndex <= 0 || organIndex != loaded)
         {
+            bool hwRunning;
+            {
+                std::lock_guard<std::mutex> sl(g_stateMutex);
+                hwRunning = g_hauptwerkRunning;
+            }
+            // No organ loaded: a short press picks this organ for the dial panel
+            // (presets browsing); the dial press or a key hold loads it.
+            if (organIndex > 0 && loaded <= 0 && hwRunning && g_pipeConnected.load() &&
+                !g_consoleBooting.load() && !IsAnyOrganLoading() && !IsOrganRequesting(organIndex))
+            {
+                SelectPanelOrgan(organIndex);
+                return;
+            }
             Log("[SD] keyUp: ignoring short press action (organIndex=%d loaded=%d held=%llu)",
                 organIndex, loaded, (unsigned long long)heldMs);
             return;

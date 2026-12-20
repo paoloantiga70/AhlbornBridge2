@@ -99,9 +99,13 @@ void TriggerTrayIconStartupFlash();
 // Stop the tray icon flashing animation.
 void StopTrayIconFlashing();
 // Enqueue a deferred command to load an installed organ by 1-based index.
-void EnqueueLoadInstalledOrgan(int index);
+// adjusting = load via "Load organ, adjusting rank audio/memory options/routing ...".
+void EnqueueLoadInstalledOrgan(int index, bool adjusting = false);
 // Enqueue a deferred command to unload the current organ.
 void EnqueueUnloadOrgan();
+// Press Cancel on Hauptwerk's "Loading organ" dialog. Returns false when no
+// organ load is in progress.
+bool CancelOrganLoad();
 // Enqueue a deferred command to toggle Bidule window visibility.
 void EnqueueToggleBidule();
 enum class FeStatus

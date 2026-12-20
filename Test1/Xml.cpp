@@ -9,8 +9,10 @@
 #include <set>
 #include <vector>
 #include <algorithm>
+#include <mutex>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <shellapi.h>
 #include <mmsystem.h>
 #pragma comment(lib, "winmm.lib")
 
@@ -86,6 +88,7 @@ namespace
     bool WriteSettingsXml(const std::wstring& inputDeviceName, const std::wstring& input2DeviceName, const std::wstring& outputDeviceName, const std::wstring& output2DeviceName, bool routerEnabled, bool closeSettingsOnDisconnect, bool showDebugConsole, bool checkForUpdateOnStart, const DeviceEnabledStates& devEnabled, bool bootstrapDefaults = false);
     std::wstring ReadHauptwerkStandbyOrgans();
     std::wstring ReadHauptwerkInstalledOrgans();
+    void SetCurrentPresetBiduleAttr(std::wstring& organContent, const std::wstring& profile);
     void EnsureAudioSettingsLoaded();
     std::wstring NormalizeAhlbornSwitchesSection(const std::wstring& section);
     std::wstring NormalizeOrganStopMappingsSection(const std::wstring& section);
@@ -113,11 +116,42 @@ namespace
 
     // Cached <OrganStopMappings> XML fragment (built on organ load, persisted to Settings.xml).
     std::wstring s_cachedOrganStopMappings;
+    // True once the cache holds the authoritative value: an empty cache after the last
+    // organ's mappings were removed must not be reloaded from the stale file.
+    bool s_organStopMappingsCacheValid = false;
 
     // Cached <HauptwerkCachePresets> XML fragment (preset metadata: descriptive name + date,
     // keyed by uniqueOrganId and preset number; persisted to Settings.xml).
     std::wstring s_cachedHauptwerkCachePresets;
     bool s_hauptwerkCachePresetsCacheValid = false;
+
+    // Cached <Options><OrganConfigPatch> body: one <Organ id=.. patch=.. configWrite=.. date=../>
+    // line per organ whose settings file has received the Config_patch blocks.
+    std::wstring s_cachedOrganConfigPatch;
+    bool s_organConfigPatchCacheValid = false;
+
+    // Cached <Options><LastLoadedOrgan>: uniqueOrganId of the last organ loaded in
+    // Hauptwerk (preselected on the Stream Deck organ/preset panel).
+    std::wstring s_cachedLastLoadedOrgan;
+    bool s_lastLoadedOrganCacheValid = false;
+
+    std::wstring NormalizeOrganConfigPatchSection(const std::wstring& section)
+    {
+        std::wstring out;
+        size_t pos = 0;
+        while (true)
+        {
+            size_t s = section.find(L"<Organ ", pos);
+            if (s == std::wstring::npos)
+                break;
+            size_t e = section.find(L"/>", s);
+            if (e == std::wstring::npos)
+                break;
+            out += L"      " + section.substr(s, e + 2 - s) + L"\r\n";
+            pos = e + 2;
+        }
+        return out;
+    }
 
     std::wstring s_cachedBidulePath;
     bool s_cachedBiduleCloseOnUnload = true;
@@ -284,13 +318,26 @@ namespace
     // return the substring between <Midi> and </Midi> (not including the tags).
     bool TryGetSection(const std::wstring& xml, const std::wstring& sectionName, std::wstring& sectionContent)
     {
-        std::wstring startTag = L"<" + sectionName + L">";
+        // Accepts both <Name> and <Name attr="...">.
+        std::wstring startTag = L"<" + sectionName;
         std::wstring endTag = L"</" + sectionName + L">";
-        size_t start = xml.find(startTag);
-        if (start == std::wstring::npos)
-            return false;
+        size_t start = 0;
+        while (true)
+        {
+            start = xml.find(startTag, start);
+            if (start == std::wstring::npos)
+                return false;
+            size_t after = start + startTag.size();
+            if (after < xml.size() && (xml[after] == L'>' || xml[after] == L' ' || xml[after] == L'\t' ||
+                                       xml[after] == L'\r' || xml[after] == L'\n'))
+                break;
+            start = after;
+        }
 
-        start += startTag.size();
+        size_t tagEnd = xml.find(L'>', start);
+        if (tagEnd == std::wstring::npos || xml[tagEnd - 1] == L'/')
+            return false;
+        start = tagEnd + 1;
         size_t end = xml.find(endTag, start);
         if (end == std::wstring::npos || end <= start)
             return false;
@@ -873,6 +920,7 @@ namespace
 
         std::map<std::wstring, std::wstring> existingOutputDeviceByUniqueId;
         std::map<std::wstring, std::wstring> existingBiduleProfileByUniqueId;
+        std::map<std::wstring, std::wstring> existingPresetsByUniqueId;
         {
             std::wstring existingSettingsXml;
             std::wstring installedOrgansSection;
@@ -901,6 +949,10 @@ namespace
                     {
                         existingOutputDeviceByUniqueId[existingUniqueId] = existingOutputDevice;
                         existingBiduleProfileByUniqueId[existingUniqueId] = existingBiduleProfile;
+                        size_t ps = organContent.find(L"<Presets");
+                        size_t pe = (ps == std::wstring::npos) ? std::wstring::npos : organContent.find(L"</Presets>", ps);
+                        if (pe != std::wstring::npos)
+                            existingPresetsByUniqueId[existingUniqueId] = organContent.substr(ps, pe + 10 - ps);
                     }
 
                     pos = closeStart + 8;
@@ -1107,6 +1159,9 @@ namespace
 				result += L"       <o><Number_Channels>" + (numberChannels > 0 ? std::to_wstring(numberChannels) : L"") + L"</Number_Channels></o>\r\n";
 				result += L"       <o><Output_Device>" + outputDevice + L"</Output_Device></o>\r\n";
 				result += L"       <o><BiduleProfile>" + biduleProfile + L"</BiduleProfile></o>\r\n";
+				auto presetsIt = existingPresetsByUniqueId.find(uniqueOrganID);
+				if (presetsIt != existingPresetsByUniqueId.end())
+					result += L"       " + presetsIt->second + L"\r\n";
 				result += L"    </Organ>\r\n";
 				printf("ReadHauptwerkInstalledOrgans: [%02d] %S (displayName: %S, channels: %d)\n", id, name.c_str(),
 					displayName.empty() ? L"(none)" : displayName.c_str(), numberChannels);
@@ -1153,12 +1208,13 @@ namespace
 		}
 		// Preserve OrganStopMappings from the file so they survive across
 		// unrelated WriteSettingsXml calls that happen before BuildOrganStopMappings runs.
-		if (s_cachedOrganStopMappings.empty())
+		if (!s_organStopMappingsCacheValid)
 		{
 			std::wstring stopMappingsSection;
 			if (TryGetSection(section, L"OrganStopMappings", stopMappingsSection))
 			{
 				s_cachedOrganStopMappings = NormalizeOrganStopMappingsSection(stopMappingsSection);
+				s_organStopMappingsCacheValid = true;
 			}
 		}
 		// Preserve <HauptwerkCachePresets> metadata (descriptive names + dates) across saves.
@@ -1494,6 +1550,20 @@ namespace
 							if (TryGetTagValue(optionsSection, L"<RestoreOrganSwitchStatesOnLoad>", L"</RestoreOrganSwitchStatesOnLoad>", optVal))
 								s_cachedRestoreOrganSwitchStates = (optVal != 0);
 						}
+						if (!s_organConfigPatchCacheValid)
+						{
+							std::wstring patchSection;
+							if (TryGetSection(optionsSection, L"OrganConfigPatch", patchSection))
+								s_cachedOrganConfigPatch = NormalizeOrganConfigPatchSection(patchSection);
+							s_organConfigPatchCacheValid = true;
+						}
+						if (!s_lastLoadedOrganCacheValid)
+						{
+							std::wstring lastOrgan;
+							if (TryGetTagStringValue(optionsSection, L"<LastLoadedOrgan>", L"</LastLoadedOrgan>", lastOrgan))
+								s_cachedLastLoadedOrgan = lastOrgan;
+							s_lastLoadedOrganCacheValid = true;
+						}
 					}
 
 				// Preserve the existing AhlbornSwitches table if it is already present in Settings.xml.
@@ -1526,12 +1596,13 @@ namespace
 					}
 					// Preserve OrganStopMappings from file when the in-memory cache is empty
 					// (e.g. on writes that happen before BuildOrganStopMappings has run).
-					if (s_cachedOrganStopMappings.empty())
+					if (!s_organStopMappingsCacheValid)
 					{
 						std::wstring savedMappings;
 						if (TryGetSection(streamDeckSection, L"OrganStopMappings", savedMappings))
 						{
-                        s_cachedOrganStopMappings = NormalizeOrganStopMappingsSection(savedMappings);
+						s_cachedOrganStopMappings = NormalizeOrganStopMappingsSection(savedMappings);
+						s_organStopMappingsCacheValid = true;
 						}
 					}
 				}
@@ -1591,7 +1662,12 @@ namespace
 			L"    <RootFolder_HauptwerkUserData>" + s_rootHauptwerkUserData + L"</RootFolder_HauptwerkUserData>\r\n"
 			L"    <RootFolder_HauptwerkSampleSetsAndComponents>" + s_rootHauptwerkSampleSets + L"</RootFolder_HauptwerkSampleSetsAndComponents>\r\n"
 			L"    <RootFolder_HauptwerkInternalWorkingFiles>" + s_rootHauptwerkWorkingFiles + L"</RootFolder_HauptwerkInternalWorkingFiles>\r\n"
-			L"    <AppDataPath>" + GetSettingsDirPath() + L"</AppDataPath>\r\n"
+			L"    <AppDataPath>" + GetSettingsDirPath() + L"</AppDataPath>\r\n" +
+			(s_cachedLastLoadedOrgan.empty() ? std::wstring() :
+				L"    <LastLoadedOrgan>" + s_cachedLastLoadedOrgan + L"</LastLoadedOrgan>\r\n") +
+			(s_cachedOrganConfigPatch.empty() ? std::wstring() :
+				L"    <OrganConfigPatch description=\"Organs whose settings file has received the Config_patch MIDI blocks (SysFunctionSwitchInputOutput, SysFunctionCCInputOutput)\">\r\n"
+				+ s_cachedOrganConfigPatch + L"    </OrganConfigPatch>\r\n") +
 			L"  </Options>\r\n"
 			L"  <StandbyeOrgans>\r\n" + standbyOrgans +
 			L"  </StandbyeOrgans>\r\n"
@@ -1606,12 +1682,12 @@ namespace
 			L"    <AhlbornSwitches>\r\n"
 				+ ahlbornSwitches + L"\r\n"
 			L"    </AhlbornSwitches>\r\n"
-			L"    <OrganSwitchStates>\r\n" + s_cachedOrganSwitchStates +
+			L"    <OrganSwitchStates description=\"Last ON/OFF state of the Ahlborn stop switches of each organ, restored when the organ is loaded\">\r\n" + s_cachedOrganSwitchStates +
 			L"    </OrganSwitchStates>\r\n"
-			L"    <OrganStopMappings>\r\n" + s_cachedOrganStopMappings +
-			L"    </OrganStopMappings>\r\n"
-			L"    <HauptwerkCachePresets>\r\n" + s_cachedHauptwerkCachePresets +
-			L"    </HauptwerkCachePresets>\r\n"
+			L"    <OrganStopMappings description=\"Ahlborn switch to Hauptwerk stop assignments of each organ, read from the SwitchInputOutput list of its organ settings file\">\r\n" + s_cachedOrganStopMappings +
+			L"    </OrganStopMappings>\r\n" +
+			(s_cachedHauptwerkCachePresets.empty() ? std::wstring() :
+				L"    <HauptwerkCachePresets>\r\n" + s_cachedHauptwerkCachePresets + L"    </HauptwerkCachePresets>\r\n") +
 			L"  </StreamDeck>\r\n"
 			L"  <Audio>\r\n"
 			L"    <AsioDevId>" + s_cachedAsioDevId + L"</AsioDevId>\r\n"
@@ -1905,6 +1981,7 @@ bool SaveInstalledOrganBiduleProfile(const std::wstring& uniqueOrganId, const st
                 return false;
 
             organContent = organContent.substr(0, valueStart) + biduleProfile + organContent.substr(valueEnd);
+            SetCurrentPresetBiduleAttr(organContent, biduleProfile);
             xml = xml.substr(0, openEnd + 1) + organContent + xml.substr(closeStart);
             s_cachedInstalledOrgans = xml;
 
@@ -3679,6 +3756,27 @@ std::wstring LoadChangelogForVersion(const std::wstring& version)
     return section.substr(first, last - first + 1);
 }
 
+std::wstring GetLastLoadedOrgan()
+{
+    if (!s_lastLoadedOrganCacheValid)
+    {
+        std::wstring xml, optionsSection, value;
+        if (TryReadSettingsXml(xml) && TryGetSection(xml, L"Options", optionsSection)
+            && TryGetTagStringValue(optionsSection, L"<LastLoadedOrgan>", L"</LastLoadedOrgan>", value))
+            s_cachedLastLoadedOrgan = value;
+        s_lastLoadedOrganCacheValid = true;
+    }
+    return s_cachedLastLoadedOrgan;
+}
+
+void SaveLastLoadedOrgan(const std::wstring& uniqueOrganId)
+{
+    if (uniqueOrganId.empty() || GetLastLoadedOrgan() == uniqueOrganId)
+        return;
+    s_cachedLastLoadedOrgan = uniqueOrganId;
+    RefreshSettingsFile();
+}
+
 bool LoadActiveSensingEnabled(bool& enabled)
 {
     std::wstring xml;
@@ -5167,14 +5265,20 @@ std::map<int, bool> LoadOrganSwitchStates(const std::wstring& uniqueOrganId)
 }
 
 // ===================== Hauptwerk cache presets =====================
-// Cache files live in {RootFolder_HauptwerkInternalWorkingFiles}\Config0-OrganCaches.
-// Active cache file:  OrganIDnnnnnn.Cache_Hauptwerk_hbb
-// Preset cache files: OrganIDnnnnnn.PresetNN.Cache_Hauptwerk_hbb
-// Because cache files are several GB we only ever rename/move them, never copy.
+// A preset is the set of files that holds one rank audio/memory/routing setup of
+// an organ:
+//   cache   {InternalWorkingFiles}\Config0-OrganCaches\OrganIDnnnnnn.Cache_Hauptwerk_hbb
+//   config  {UserData}\Config0-OrganSettings\OrganIDnnnnnnConfig.OrganConfig_Hauptwerk_xml
+//   backup  {UserData}\Config0-OrganSettings\OrganIDnnnnnnConfig-PrimaryBackup.OrganConfig_Hauptwerk_xml
+//   Bidule  <settings>\BiduleProfiles\<organ name> (PresetNN).bidule
+// The preset in use (CurrentPresetUsed, stored as cur="N" in the metadata) owns
+// the active, unsuffixed Hauptwerk files. Every other preset is parked with a
+// ".PresetNN" infix. Cache files are several GB, so they are only ever moved.
 
 namespace
 {
     const wchar_t* const kCacheSuffix = L".Cache_Hauptwerk_hbb";
+    const wchar_t* const kOrganConfigSuffix = L".OrganConfig_Hauptwerk_xml";
 
     std::wstring GetOrganCacheFolderPath()
     {
@@ -5198,6 +5302,16 @@ namespace
         return root + L"\\Config0-OrganCaches";
     }
 
+    std::wstring GetOrganSettingsFolderPath()
+    {
+        std::wstring root = GetConfiguredHauptwerkUserDataRoot();
+        if (root.empty())
+            return {};
+        if (root.back() == L'\\' || root.back() == L'/')
+            root.pop_back();
+        return root + L"\\Config0-OrganSettings";
+    }
+
     // Builds "OrganIDnnnnnn" (6-digit zero-padded) from the numeric uniqueOrganId ("2223").
     std::wstring MakeOrganCacheId(const std::wstring& uniqueOrganId)
     {
@@ -5213,24 +5327,34 @@ namespace
         return buf;
     }
 
-    std::wstring GetActiveCacheFilePath(const std::wstring& uniqueOrganId)
+    std::wstring PresetInfix(int presetNumber)
     {
-        std::wstring folder = GetOrganCacheFolderPath();
-        std::wstring cacheId = MakeOrganCacheId(uniqueOrganId);
-        if (folder.empty() || cacheId.empty())
-            return {};
-        return folder + L"\\" + cacheId + kCacheSuffix;
+        wchar_t buf[16] = {};
+        swprintf_s(buf, L".Preset%02d", presetNumber);
+        return buf;
     }
 
-    std::wstring GetPresetCacheFilePath(const std::wstring& uniqueOrganId, int presetNumber)
+    enum class PresetFile { Cache, Config, Backup };
+
+    // presetNumber 0 = the active (unsuffixed) Hauptwerk file.
+    std::wstring GetPresetFilePath(const std::wstring& uniqueOrganId, PresetFile kind, int presetNumber)
     {
-        std::wstring folder = GetOrganCacheFolderPath();
-        std::wstring cacheId = MakeOrganCacheId(uniqueOrganId);
-        if (folder.empty() || cacheId.empty())
+        std::wstring id = MakeOrganCacheId(uniqueOrganId);
+        if (id.empty())
             return {};
-        wchar_t num[16] = {};
-        swprintf_s(num, L"Preset%02d", presetNumber);
-        return folder + L"\\" + cacheId + L"." + num + kCacheSuffix;
+        std::wstring infix = presetNumber > 0 ? PresetInfix(presetNumber) : std::wstring();
+        if (kind == PresetFile::Cache)
+        {
+            std::wstring folder = GetOrganCacheFolderPath();
+            if (folder.empty())
+                return {};
+            return folder + L"\\" + id + infix + kCacheSuffix;
+        }
+        std::wstring folder = GetOrganSettingsFolderPath();
+        if (folder.empty())
+            return {};
+        std::wstring base = id + (kind == PresetFile::Config ? L"Config" : L"Config-PrimaryBackup");
+        return folder + L"\\" + base + infix + kOrganConfigSuffix;
     }
 
     bool CachePresetFileExists(const std::wstring& path)
@@ -5241,43 +5365,75 @@ namespace
         return (attrs != INVALID_FILE_ATTRIBUTES) && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
     }
 
-    // Scan on-disk preset files for a given organ and return the preset numbers present.
-    std::vector<int> ScanPresetNumbersOnDisk(const std::wstring& uniqueOrganId)
+    // Hauptwerk may still hold a file for a moment after an unload: retry while
+    // the failure looks transient.
+    bool MoveFileWithRetry(const std::wstring& from, const std::wstring& to, DWORD flags, DWORD timeoutMs)
     {
-        std::vector<int> numbers;
-        std::wstring folder = GetOrganCacheFolderPath();
-        std::wstring cacheId = MakeOrganCacheId(uniqueOrganId);
-        if (folder.empty() || cacheId.empty())
-            return numbers;
+        ULONGLONG start = GetTickCount64();
+        while (true)
+        {
+            if (MoveFileExW(from.c_str(), to.c_str(), flags))
+                return true;
+            DWORD e = GetLastError();
+            bool transient = (e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED);
+            if (!transient || GetTickCount64() - start >= timeoutMs)
+            {
+                SetLastError(e);
+                return false;
+            }
+            Sleep(200);
+        }
+    }
 
-        std::wstring pattern = folder + L"\\" + cacheId + L".Preset*" + kCacheSuffix;
+    void CollectPresetNumbers(const std::wstring& pattern, std::set<int>& numbers)
+    {
         WIN32_FIND_DATAW fd = {};
         HANDLE hFind = FindFirstFileW(pattern.c_str(), &fd);
         if (hFind == INVALID_HANDLE_VALUE)
-            return numbers;
+            return;
         do
         {
             std::wstring name = fd.cFileName;
             size_t p = name.find(L".Preset");
             if (p == std::wstring::npos)
                 continue;
-            size_t digitStart = p + 7;
+            size_t d = p + 7;
             std::wstring digits;
-            while (digitStart < name.size() && name[digitStart] >= L'0' && name[digitStart] <= L'9')
-                digits.push_back(name[digitStart++]);
+            while (d < name.size() && name[d] >= L'0' && name[d] <= L'9')
+                digits.push_back(name[d++]);
             if (!digits.empty())
-                numbers.push_back(_wtoi(digits.c_str()));
+            {
+                int n = _wtoi(digits.c_str());
+                if (n > 0)
+                    numbers.insert(n);
+            }
         } while (FindNextFileW(hFind, &fd));
         FindClose(hFind);
-        std::sort(numbers.begin(), numbers.end());
+    }
+
+    // Numbers of the parked presets found on disk (parked cache and/or config file).
+    std::set<int> ScanPresetNumbersOnDisk(const std::wstring& uniqueOrganId)
+    {
+        std::set<int> numbers;
+        std::wstring id = MakeOrganCacheId(uniqueOrganId);
+        if (id.empty())
+            return numbers;
+        std::wstring cacheFolder = GetOrganCacheFolderPath();
+        if (!cacheFolder.empty())
+            CollectPresetNumbers(cacheFolder + L"\\" + id + L".Preset*" + kCacheSuffix, numbers);
+        std::wstring settingsFolder = GetOrganSettingsFolderPath();
+        if (!settingsFolder.empty())
+            CollectPresetNumbers(settingsFolder + L"\\" + id + L"Config.Preset*" + kOrganConfigSuffix, numbers);
         return numbers;
     }
 
-    // ----- Preset metadata (descriptive name + date) persisted in Settings.xml -----
-    // Serialized form inside <HauptwerkCachePresets>:
-    //   <Organ id="2223">
-    //     <p n="1" nam="..." date="..."/>
-    //   </Organ>
+    // ----- Preset metadata persisted in Settings.xml -----
+    // Stored in the organ's node of <InstalledOrgans>:
+    //   <Presets current="2" total="3">
+    //     <Preset number="1" name="..." date="..." bidule="..." settingsCreated="..."/>
+    //   </Presets>
+    // The old <StreamDeck><HauptwerkCachePresets> form (<Organ id=".." cur=".."><p n= nam= date=/>)
+    // is still read for migration and keeps the presets of organs no longer installed.
 
     std::wstring CachePresetXmlEscapeAttr(const std::wstring& in)
     {
@@ -5311,100 +5467,291 @@ namespace
         return out;
     }
 
-    struct CachePresetMeta { std::wstring name; std::wstring date; };
+    struct CachePresetMeta
+    {
+        std::wstring name;
+        std::wstring date;
+        // Creation time (FILETIME) of the preset's organ settings file: Hauptwerk keeps it
+        // across saves, so a different value means the file was regenerated from scratch.
+        unsigned long long configCreated = 0;
+        // Bidule profile file of the preset (informational: written from the files on disk).
+        std::wstring bidule;
+    };
 
-    // Parse the whole cached section into map<organId, map<number, meta>>.
-    std::map<std::wstring, std::map<int, CachePresetMeta>> ParseAllPresetMeta()
+    struct OrganPresetMeta
+    {
+        int current = 0;                          // CurrentPresetUsed (0 = not assigned yet)
+        std::map<int, CachePresetMeta> presets;   // slot 0 = active-cache name of the old scheme
+    };
+
+    using PresetMetaMap = std::map<std::wstring, OrganPresetMeta>;
+
+    std::wstring ReadPresetMetaAttr(const std::wstring& node, const wchar_t* key)
+    {
+        std::wstring k = key;
+        size_t kp = node.find(k);
+        if (kp == std::wstring::npos)
+            return {};
+        kp += k.size();
+        size_t ke = node.find(L'"', kp);
+        if (ke == std::wstring::npos)
+            return {};
+        return node.substr(kp, ke - kp);
+    }
+
+    void ParsePresetItems(const std::wstring& body, const wchar_t* itemTag, const wchar_t* numberKey,
+                          const wchar_t* nameKey, const wchar_t* createdKey, OrganPresetMeta& meta)
+    {
+        size_t ppos = 0;
+        while (true)
+        {
+            size_t pstart = body.find(itemTag, ppos);
+            if (pstart == std::wstring::npos)
+                break;
+            size_t pend = body.find(L"/>", pstart);
+            if (pend == std::wstring::npos)
+                break;
+            std::wstring node = body.substr(pstart, pend - pstart + 2);
+
+            std::wstring nStr = ReadPresetMetaAttr(node, numberKey);
+            if (!nStr.empty())
+            {
+                CachePresetMeta m;
+                m.name = CachePresetXmlUnescapeAttr(ReadPresetMetaAttr(node, nameKey));
+                m.date = CachePresetXmlUnescapeAttr(ReadPresetMetaAttr(node, L" date=\""));
+                m.bidule = CachePresetXmlUnescapeAttr(ReadPresetMetaAttr(node, L" bidule=\""));
+                std::wstring cfg = ReadPresetMetaAttr(node, createdKey);
+                if (!cfg.empty())
+                    m.configCreated = _wcstoui64(cfg.c_str(), nullptr, 10);
+                meta.presets[_wtoi(nStr.c_str())] = m;
+            }
+            ppos = pend + 2;
+        }
+    }
+
+    void SerializeAndPersistPresetMeta(const PresetMetaMap& all);
+    std::wstring NormalizeOrganKey(const std::wstring& uniqueOrganId);
+
+    PresetMetaMap ParseAllPresetMeta()
     {
         EnsureStreamDeckSettingsLoaded();
-        std::map<std::wstring, std::map<int, CachePresetMeta>> all;
-        const std::wstring& section = s_cachedHauptwerkCachePresets;
+        EnsureInstalledOrgansLoaded();
+        PresetMetaMap all;
+        std::set<std::wstring> installedKeys;
+        bool migrate = false;
+
+        const std::wstring organs = s_cachedInstalledOrgans;
         size_t pos = 0;
+        while (true)
+        {
+            size_t start = organs.find(L"<Organ", pos);
+            if (start == std::wstring::npos)
+                break;
+            size_t openEnd = organs.find(L'>', start);
+            size_t close = (openEnd == std::wstring::npos) ? std::wstring::npos : organs.find(L"</Organ>", openEnd);
+            if (close == std::wstring::npos)
+                break;
+            std::wstring content = organs.substr(openEnd + 1, close - openEnd - 1);
+            pos = close + 8;
+
+            std::wstring uid;
+            TryGetTagStringValue(content, L"<Identification_UniqueOrganID>", L"</Identification_UniqueOrganID>", uid);
+            if (uid.empty())
+                continue;
+            installedKeys.insert(NormalizeOrganKey(uid));
+
+            size_t ps = content.find(L"<Presets");
+            size_t te = (ps == std::wstring::npos) ? std::wstring::npos : content.find(L'>', ps);
+            size_t pe = (te == std::wstring::npos) ? std::wstring::npos : content.find(L"</Presets>", te);
+            if (pe == std::wstring::npos)
+                continue;
+            OrganPresetMeta meta;
+            std::wstring openTag = content.substr(ps, te - ps + 1);
+            if (openTag.find(L" total=\"") == std::wstring::npos)
+                migrate = true;
+            std::wstring cur = ReadPresetMetaAttr(openTag, L" current=\"");
+            if (!cur.empty())
+                meta.current = _wtoi(cur.c_str());
+            ParsePresetItems(content.substr(te + 1, pe - te - 1), L"<Preset ", L" number=\"", L" name=\"",
+                             L" settingsCreated=\"", meta);
+            all[NormalizeOrganKey(uid)] = meta;
+        }
+
+        // Old <HauptwerkCachePresets> section.
+        const std::wstring section = s_cachedHauptwerkCachePresets;
+        pos = 0;
         while (true)
         {
             size_t start = section.find(L"<Organ", pos);
             if (start == std::wstring::npos)
                 break;
             size_t openEnd = section.find(L'>', start);
-            size_t close = section.find(L"</Organ>", openEnd);
-            if (openEnd == std::wstring::npos || close == std::wstring::npos)
+            size_t close = (openEnd == std::wstring::npos) ? std::wstring::npos : section.find(L"</Organ>", openEnd);
+            if (close == std::wstring::npos)
                 break;
-
             std::wstring openTag = section.substr(start, openEnd - start + 1);
             std::wstring body = section.substr(openEnd + 1, close - openEnd - 1);
-
-            std::wstring oid;
-            size_t idPos = openTag.find(L"id=\"");
-            if (idPos != std::wstring::npos)
-            {
-                idPos += 4;
-                size_t idEnd = openTag.find(L'"', idPos);
-                if (idEnd != std::wstring::npos)
-                    oid = openTag.substr(idPos, idEnd - idPos);
-            }
-
-            if (!oid.empty())
-            {
-                std::map<int, CachePresetMeta> metaMap;
-                size_t ppos = 0;
-                while (true)
-                {
-                    size_t pstart = body.find(L"<p ", ppos);
-                    if (pstart == std::wstring::npos)
-                        break;
-                    size_t pend = body.find(L"/>", pstart);
-                    if (pend == std::wstring::npos)
-                        break;
-                    std::wstring node = body.substr(pstart, pend - pstart + 2);
-
-                    auto readAttr = [&node](const wchar_t* key) -> std::wstring
-                    {
-                        std::wstring k = key;
-                        size_t kp = node.find(k);
-                        if (kp == std::wstring::npos)
-                            return {};
-                        kp += k.size();
-                        size_t ke = node.find(L'"', kp);
-                        if (ke == std::wstring::npos)
-                            return {};
-                        return node.substr(kp, ke - kp);
-                    };
-
-                    std::wstring nStr = readAttr(L"n=\"");
-                    if (!nStr.empty())
-                    {
-                        int n = _wtoi(nStr.c_str());
-                        CachePresetMeta m;
-                        m.name = CachePresetXmlUnescapeAttr(readAttr(L"nam=\""));
-                        m.date = CachePresetXmlUnescapeAttr(readAttr(L"date=\""));
-                        metaMap[n] = m;
-                    }
-                    ppos = pend + 2;
-                }
-                all[oid] = metaMap;
-            }
             pos = close + 8;
+
+            std::wstring oid = ReadPresetMetaAttr(openTag, L" id=\"");
+            if (oid.empty() || all.count(NormalizeOrganKey(oid)))
+                continue;
+            OrganPresetMeta meta;
+            std::wstring cur = ReadPresetMetaAttr(openTag, L" cur=\"");
+            if (!cur.empty())
+                meta.current = _wtoi(cur.c_str());
+            ParsePresetItems(body, L"<p ", L" n=\"", L" nam=\"", L" cfg=\"", meta);
+            all[NormalizeOrganKey(oid)] = meta;
+            if (installedKeys.count(NormalizeOrganKey(oid)))
+                migrate = true;
+        }
+
+        static std::atomic<bool> s_migrated{ false };
+        if (migrate && !s_migrated.exchange(true))
+        {
+            printf("[CachePreset] Preset metadata moved into the <InstalledOrgans> organ nodes.\n");
+            SerializeAndPersistPresetMeta(all);
         }
         return all;
     }
 
-    void SerializeAndPersistPresetMeta(const std::map<std::wstring, std::map<int, CachePresetMeta>>& all)
+    std::wstring GetPresetBiduleProfilePath(const std::wstring& uniqueOrganId, int presetNumber);
+    std::wstring FileNameOfPath(const std::wstring& path);
+
+    std::wstring BuildOrganPresetsBlock(const std::wstring& uniqueOrganId, const OrganPresetMeta& meta,
+                                        const std::wstring& activeProfile)
     {
-        std::wstring serialized;
-        for (const auto& [oid, metaMap] : all)
+        std::wstring block = L"       <Presets current=\"" + std::to_wstring(meta.current) + L"\" total=\""
+                           + std::to_wstring(meta.presets.size()) + L"\">\r\n";
+        for (const auto& [n, m] : meta.presets)
         {
+            // The preset in use loads the organ's associated profile; the others keep
+            // theirs under the "(PresetNN)" name until they are loaded again.
+            std::wstring bidule;
+            if (n == meta.current)
+            {
+                bidule = activeProfile;
+            }
+            else
+            {
+                std::wstring path = GetPresetBiduleProfilePath(uniqueOrganId, n);
+                if (!path.empty() && CachePresetFileExists(path))
+                    bidule = FileNameOfPath(path);
+            }
+            block += L"          <Preset number=\"" + std::to_wstring(n) + L"\" name=\"" + CachePresetXmlEscapeAttr(m.name)
+                   + L"\" date=\"" + CachePresetXmlEscapeAttr(m.date) + L"\" bidule=\"" + CachePresetXmlEscapeAttr(bidule) + L"\"";
+            if (m.configCreated != 0)
+                block += L" settingsCreated=\"" + std::to_wstring(m.configCreated) + L"\"";
+            block += L"/>\r\n";
+        }
+        block += L"       </Presets>\r\n";
+        return block;
+    }
+
+    void SerializeAndPersistPresetMeta(const PresetMetaMap& all)
+    {
+        EnsureInstalledOrgansLoaded();
+        std::set<std::wstring> stored;
+        std::wstring xml = s_cachedInstalledOrgans;
+        size_t pos = 0;
+        while (true)
+        {
+            size_t start = xml.find(L"<Organ", pos);
+            if (start == std::wstring::npos)
+                break;
+            size_t openEnd = xml.find(L'>', start);
+            size_t close = (openEnd == std::wstring::npos) ? std::wstring::npos : xml.find(L"</Organ>", openEnd);
+            if (close == std::wstring::npos)
+                break;
+            std::wstring content = xml.substr(openEnd + 1, close - openEnd - 1);
+
+            size_t ps = content.find(L"<Presets");
+            size_t pe = (ps == std::wstring::npos) ? std::wstring::npos : content.find(L"</Presets>", ps);
+            if (pe != std::wstring::npos)
+            {
+                size_t lineStart = content.rfind(L'\n', ps);
+                lineStart = (lineStart == std::wstring::npos) ? ps : lineStart + 1;
+                pe += 10;
+                if (content.compare(pe, 2, L"\r\n") == 0)
+                    pe += 2;
+                content.erase(lineStart, pe - lineStart);
+            }
+
+            std::wstring uid;
+            TryGetTagStringValue(content, L"<Identification_UniqueOrganID>", L"</Identification_UniqueOrganID>", uid);
+            auto it = uid.empty() ? all.end() : all.find(NormalizeOrganKey(uid));
+            if (it != all.end() && (it->second.current > 0 || !it->second.presets.empty()))
+            {
+                std::wstring activeProfile;
+                TryGetTagStringValue(content, L"<BiduleProfile>", L"</BiduleProfile>", activeProfile);
+                size_t insertAt = content.rfind(L'\n');
+                insertAt = (insertAt == std::wstring::npos) ? content.size() : insertAt + 1;
+                content.insert(insertAt, BuildOrganPresetsBlock(uid, it->second, activeProfile));
+                stored.insert(it->first);
+            }
+
+            xml = xml.substr(0, openEnd + 1) + content + xml.substr(close);
+            pos = openEnd + 1 + content.size() + 8;
+        }
+        s_cachedInstalledOrgans = xml;
+
+        // Organs that are not installed (any more) keep their presets in the old section.
+        std::wstring serialized;
+        for (const auto& [oid, meta] : all)
+        {
+            if (stored.count(oid))
+                continue;
             std::wstring body;
-            for (const auto& [n, m] : metaMap)
+            for (const auto& [n, m] : meta.presets)
             {
                 body += L"        <p n=\"" + std::to_wstring(n) + L"\" nam=\"" + CachePresetXmlEscapeAttr(m.name)
-                     + L"\" date=\"" + CachePresetXmlEscapeAttr(m.date) + L"\"/>\r\n";
+                     + L"\" date=\"" + CachePresetXmlEscapeAttr(m.date) + L"\"";
+                if (m.configCreated != 0)
+                    body += L" cfg=\"" + std::to_wstring(m.configCreated) + L"\"";
+                body += L"/>\r\n";
             }
-            if (!body.empty())
-                serialized += L"      <Organ id=\"" + oid + L"\">\r\n" + body + L"      </Organ>\r\n";
+            if (body.empty() && meta.current <= 0)
+                continue;
+            serialized += L"      <Organ id=\"" + oid + L"\"";
+            if (meta.current > 0)
+                serialized += L" cur=\"" + std::to_wstring(meta.current) + L"\"";
+            serialized += L">\r\n" + body + L"      </Organ>\r\n";
         }
         s_cachedHauptwerkCachePresets = serialized;
         s_hauptwerkCachePresetsCacheValid = true;
         RefreshSettingsFile();
+    }
+
+    // Keeps the bidule attribute of the preset in use in step with <BiduleProfile>.
+    void SetCurrentPresetBiduleAttr(std::wstring& organContent, const std::wstring& profile)
+    {
+        size_t ps = organContent.find(L"<Presets");
+        size_t te = (ps == std::wstring::npos) ? std::wstring::npos : organContent.find(L'>', ps);
+        size_t pe = (te == std::wstring::npos) ? std::wstring::npos : organContent.find(L"</Presets>", te);
+        if (pe == std::wstring::npos)
+            return;
+        std::wstring cur = ReadPresetMetaAttr(organContent.substr(ps, te - ps + 1), L" current=\"");
+        if (cur.empty())
+            return;
+        size_t np = organContent.find(L"<Preset number=\"" + cur + L"\"", te);
+        if (np == std::wstring::npos || np > pe)
+            return;
+        size_t ne = organContent.find(L"/>", np);
+        if (ne == std::wstring::npos || ne > pe)
+            return;
+        std::wstring value = CachePresetXmlEscapeAttr(profile);
+        size_t bp = organContent.find(L" bidule=\"", np);
+        if (bp != std::wstring::npos && bp < ne)
+        {
+            bp += 9;
+            size_t be = organContent.find(L'"', bp);
+            if (be != std::wstring::npos && be <= ne)
+                organContent.replace(bp, be - bp, value);
+        }
+        else
+        {
+            organContent.insert(ne, L" bidule=\"" + value + L"\"");
+        }
     }
 
     std::wstring CachePresetTimestampString()
@@ -5414,6 +5761,13 @@ namespace
         wchar_t buf[32] = {};
         swprintf_s(buf, L"%04d-%02d-%02d %02d:%02d",
                    st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+        return buf;
+    }
+
+    std::wstring DefaultPresetName(int presetNumber)
+    {
+        wchar_t buf[32] = {};
+        swprintf_s(buf, L"Preset %02d", presetNumber);
         return buf;
     }
 
@@ -5428,579 +5782,777 @@ namespace
         return std::to_wstring(_wtoi(digits.c_str()));
     }
 
-    // ----- Bidule profiles associated with cache presets -----
-    // Each cache preset can carry a matching Bidule profile snapshot so that
-    // restoring a preset also restores its audio/routing configuration. The
-    // snapshot files live next to the organ's active Bidule profile and follow
-    // the same slot scheme as the cache files:
-    //   <settings>\BiduleProfiles\OrganIDnnnnnn.PresetNN.bidule
+    // Organs whose preset in use is parked while the rank options dialog is open.
+    // Their parked files carry the current number, which must not be taken for
+    // a number clash by EnsureCurrentPreset.
+    std::mutex g_parkedOrganMutex;
+    std::set<std::wstring> g_parkedOrganKeys;
 
-    // Resolves the full path of the organ's currently active Bidule profile.
-    // Returns an empty string when no profile is assigned to the organ.
-    std::wstring ResolveActiveBiduleProfilePath(const std::wstring& uniqueOrganId)
+    void SetOrganPresetParked(const std::wstring& uniqueOrganId, bool parked)
+    {
+        std::lock_guard<std::mutex> lock(g_parkedOrganMutex);
+        if (parked)
+            g_parkedOrganKeys.insert(NormalizeOrganKey(uniqueOrganId));
+        else
+            g_parkedOrganKeys.erase(NormalizeOrganKey(uniqueOrganId));
+    }
+
+    bool IsOrganPresetParked(const std::wstring& uniqueOrganId)
+    {
+        std::lock_guard<std::mutex> lock(g_parkedOrganMutex);
+        return g_parkedOrganKeys.count(NormalizeOrganKey(uniqueOrganId)) != 0;
+    }
+
+    // ----- Bidule profiles of the presets -----
+
+    std::wstring GetBiduleProfilesDirPath()
+    {
+        return GetSettingsDirPath() + L"\\BiduleProfiles";
+    }
+
+    std::wstring FileNameOfPath(const std::wstring& path)
+    {
+        size_t sep = path.find_last_of(L"\\/");
+        return (sep == std::wstring::npos) ? path : path.substr(sep + 1);
+    }
+
+    bool FindInstalledOrganByUid(const std::wstring& uniqueOrganId, InstalledOrganInfo& out)
     {
         std::wstring key = NormalizeOrganKey(uniqueOrganId);
-        std::vector<InstalledOrganInfo> organs = LoadInstalledOrganInfos();
-        std::wstring profile;
-        for (const auto& o : organs)
+        for (const auto& o : LoadInstalledOrganInfos())
         {
             if (NormalizeOrganKey(o.uniqueOrganId) == key)
             {
-                profile = o.biduleProfile;
-                break;
+                out = o;
+                return true;
             }
         }
-        if (profile.empty())
+        return false;
+    }
+
+    std::wstring SanitizeProfileFileStem(const std::wstring& name)
+    {
+        std::wstring s;
+        for (wchar_t c : name)
+            s.push_back(wcschr(L"\\/:*?\"<>|", c) ? L'_' : c);
+        size_t first = s.find_first_not_of(L" \t");
+        if (first == std::wstring::npos)
+            return {};
+        s.erase(0, first);
+        while (!s.empty() && (s.back() == L' ' || s.back() == L'\t' || s.back() == L'.'))
+            s.pop_back();
+        return s;
+    }
+
+    // "<organ name> (PresetNN).bidule"
+    std::wstring BuildPresetBiduleFileName(const std::wstring& uniqueOrganId, int presetNumber)
+    {
+        if (presetNumber <= 0)
+            return {};
+        std::wstring stem;
+        InstalledOrganInfo organ;
+        if (FindInstalledOrganByUid(uniqueOrganId, organ))
+            stem = SanitizeProfileFileStem(organ.name.empty() ? organ.displayName : organ.name);
+        if (stem.empty())
+            stem = MakeOrganCacheId(uniqueOrganId);
+        if (stem.empty())
+            return {};
+        wchar_t suffix[32] = {};
+        swprintf_s(suffix, L" (Preset%02d).bidule", presetNumber);
+        return stem + suffix;
+    }
+
+    std::wstring GetPresetBiduleProfilePath(const std::wstring& uniqueOrganId, int presetNumber)
+    {
+        std::wstring name = BuildPresetBiduleFileName(uniqueOrganId, presetNumber);
+        return name.empty() ? std::wstring() : GetBiduleProfilesDirPath() + L"\\" + name;
+    }
+
+    // Full path of the organ's associated Bidule profile (empty when none is assigned).
+    std::wstring ResolveActiveBiduleProfilePath(const std::wstring& uniqueOrganId)
+    {
+        InstalledOrganInfo organ;
+        if (!FindInstalledOrganByUid(uniqueOrganId, organ) || organ.biduleProfile.empty())
             return {};
 
+        const std::wstring& profile = organ.biduleProfile;
         bool rooted = (profile.size() > 2 && profile[1] == L':' &&
                        (profile[2] == L'\\' || profile[2] == L'/'));
         bool unc = (profile.size() > 1 && profile[0] == L'\\' && profile[1] == L'\\');
         if (rooted || unc)
             return profile;
 
-        return GetSettingsDirPath() + L"\\BiduleProfiles\\" + profile;
+        return GetBiduleProfilesDirPath() + L"\\" + profile;
     }
 
-    // Builds the per-preset Bidule profile snapshot path for the given slot.
-    std::wstring GetPresetBiduleProfilePath(const std::wstring& uniqueOrganId, int presetNumber)
-    {
-        std::wstring cacheId = MakeOrganCacheId(uniqueOrganId);
-        if (cacheId.empty())
-            return {};
-        wchar_t num[16] = {};
-        swprintf_s(num, L"Preset%02d", presetNumber);
-        return GetSettingsDirPath() + L"\\BiduleProfiles\\" + cacheId + L"." + num + L".bidule";
-    }
-
-    bool BiduleProfileFileExists(const std::wstring& path)
-    {
-        if (path.empty())
-            return false;
-        DWORD attrs = GetFileAttributesW(path.c_str());
-        return (attrs != INVALID_FILE_ATTRIBUTES) && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
-    }
-
-    // Returns the organ's display name (falls back to internal name) for a given id.
-    std::wstring GetOrganDisplayNameById(const std::wstring& uniqueOrganId)
-    {
-        std::wstring key = NormalizeOrganKey(uniqueOrganId);
-        for (const auto& o : LoadInstalledOrganInfos())
-        {
-            if (NormalizeOrganKey(o.uniqueOrganId) == key)
-                return o.displayName.empty() ? o.name : o.displayName;
-        }
-        return {};
-    }
-
-    // Returns the organ's internal name (used to build the profile file name).
-    std::wstring GetOrganInternalNameById(const std::wstring& uniqueOrganId)
-    {
-        std::wstring key = NormalizeOrganKey(uniqueOrganId);
-        for (const auto& o : LoadInstalledOrganInfos())
-        {
-            if (NormalizeOrganKey(o.uniqueOrganId) == key)
-                return o.name.empty() ? o.displayName : o.name;
-        }
-        return {};
-    }
-
-    // True when the path refers to the shared Default template, which must never
-    // be archived or treated as a real per-organ configured profile.
+    // The shared Default template is never a real per-organ profile.
     bool IsDefaultBiduleProfilePath(const std::wstring& path)
     {
         if (path.empty())
             return false;
-        size_t sep = path.find_last_of(L"\\/");
-        std::wstring name = (sep == std::wstring::npos) ? path : path.substr(sep + 1);
+        std::wstring name = FileNameOfPath(path);
         return _wcsicmp(name.c_str(), L"Default.bidule") == 0 ||
                _wcsicmp(name.c_str(), L"DefaultActive.bidule") == 0;
     }
 
-    std::string BiduleUtf8FromWide(const std::wstring& w)
+    // GainMemory.ini keeps the remembered GAIN_* values in a section named after the
+    // profile file, so the section must follow the profile when it is renamed.
+    void MoveGainMemorySection(const std::wstring& fromFileName, const std::wstring& toFileName)
     {
-        std::string s;
-        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        if (n > 1)
-        {
-            s.resize(n - 1);
-            WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
-        }
-        return s;
+        std::wstring ini = GetBiduleProfilesDirPath() + L"\\GainMemory.ini";
+        if (!CachePresetFileExists(ini))
+            return;
+        std::vector<wchar_t> buf(8192, L'\0');
+        DWORD n = GetPrivateProfileSectionW(fromFileName.c_str(), buf.data(), static_cast<DWORD>(buf.size()), ini.c_str());
+        if (n > 0 && !toFileName.empty())
+            WritePrivateProfileSectionW(toFileName.c_str(), buf.data(), ini.c_str());
+        WritePrivateProfileStringW(fromFileName.c_str(), nullptr, nullptr, ini.c_str());
     }
 
-    bool ReadBiduleProfileBytes(const std::wstring& filePath, std::string& content)
+    // Moves a Bidule profile together with Bidule's ".previous" backup and its gains.
+    bool MoveBiduleProfile(const std::wstring& from, const std::wstring& to)
     {
-        content.clear();
-        HANDLE h = CreateFileW(filePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
-                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE)
+        if (!MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_COPY_ALLOWED))
             return false;
-        LARGE_INTEGER sz{};
-        bool ok = false;
-        if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < (100 * 1024 * 1024))
+        std::wstring prevFrom = from + L".previous";
+        if (CachePresetFileExists(prevFrom))
+            MoveFileExW(prevFrom.c_str(), (to + L".previous").c_str(), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING);
+        MoveGainMemorySection(FileNameOfPath(from), FileNameOfPath(to));
+        return true;
+    }
+
+    void DeleteBiduleProfile(const std::wstring& path)
+    {
+        DeleteFileW(path.c_str());
+        DeleteFileW((path + L".previous").c_str());
+        MoveGainMemorySection(FileNameOfPath(path), std::wstring());
+    }
+
+    // Gives the organ's associated Bidule profile the file name of preset 'presetNumber'
+    // (e.g. "Leens Hinsz.bidule" -> "Leens Hinsz (Preset01).bidule") and updates the
+    // association. Returns the resulting profile path, empty when none is associated.
+    std::wstring AdoptActiveBiduleProfileAsPreset(const std::wstring& uniqueOrganId, int presetNumber)
+    {
+        std::wstring active = ResolveActiveBiduleProfilePath(uniqueOrganId);
+        if (active.empty() || IsDefaultBiduleProfilePath(active) || !CachePresetFileExists(active))
+            return {};
+        std::wstring target = GetPresetBiduleProfilePath(uniqueOrganId, presetNumber);
+        if (target.empty() || _wcsicmp(active.c_str(), target.c_str()) == 0)
+            return active;
+        if (CachePresetFileExists(target))
         {
-            content.resize(static_cast<size_t>(sz.QuadPart));
-            DWORD read = 0;
-            if (ReadFile(h, &content[0], static_cast<DWORD>(content.size()), &read, nullptr))
+            printf("[CachePreset] Bidule profile '%S' not renamed: '%S' already exists.\n",
+                   active.c_str(), target.c_str());
+            return active;
+        }
+        if (!MoveBiduleProfile(active, target))
+        {
+            printf("[CachePreset] Could not rename Bidule profile '%S' (error %lu).\n", active.c_str(), GetLastError());
+            return active;
+        }
+        SaveInstalledOrganBiduleProfile(uniqueOrganId, FileNameOfPath(target));
+        printf("[CachePreset] Bidule profile renamed: '%S' -> '%S'.\n",
+               FileNameOfPath(active).c_str(), FileNameOfPath(target).c_str());
+        return target;
+    }
+
+    // First number not used by a parked preset (files on disk) nor by a leftover
+    // Bidule profile of that number.
+    int FindFirstFreePresetNumber(const std::wstring& uniqueOrganId)
+    {
+        std::set<int> used = ScanPresetNumbersOnDisk(uniqueOrganId);
+        int n = 1;
+        while (used.count(n) || CachePresetFileExists(GetPresetBiduleProfilePath(uniqueOrganId, n)))
+            ++n;
+        return n;
+    }
+
+    // Returns the organ's CurrentPresetUsed, assigning it on first use: the active
+    // files become the first free preset number, the stale entries of the old
+    // cache-only scheme are dropped and old "OrganIDnnnnnn.PresetNN.bidule"
+    // snapshots of parked presets get the new profile name. Persists when changed.
+    // Serializes the preset operations (file moves + metadata) between the UI, the
+    // rank-options session and the periodic title/badge refresh.
+    std::recursive_mutex& PresetOpMutex()
+    {
+        static std::recursive_mutex m;
+        return m;
+    }
+
+    bool GetFileCreationTime64(const std::wstring& path, unsigned long long& out)
+    {
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+            return false;
+        out = (static_cast<unsigned long long>(fad.ftCreationTime.dwHighDateTime) << 32) |
+              fad.ftCreationTime.dwLowDateTime;
+        return out != 0;
+    }
+
+    // "YYYY-MM-DD HH:MM" (local time) -> UTC FILETIME; 0 when it cannot be parsed.
+    unsigned long long PresetDateToFileTime(const std::wstring& date)
+    {
+        SYSTEMTIME local = {};
+        int y = 0, mo = 0, d = 0, h = 0, mi = 0;
+        if (swscanf_s(date.c_str(), L"%d-%d-%d %d:%d", &y, &mo, &d, &h, &mi) != 5)
+            return 0;
+        local.wYear = static_cast<WORD>(y);
+        local.wMonth = static_cast<WORD>(mo);
+        local.wDay = static_cast<WORD>(d);
+        local.wHour = static_cast<WORD>(h);
+        local.wMinute = static_cast<WORD>(mi);
+        SYSTEMTIME utc = {};
+        FILETIME ft = {};
+        if (!TzSpecificLocalTimeToSystemTime(nullptr, &local, &utc) || !SystemTimeToFileTime(&utc, &ft))
+            return 0;
+        return (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    }
+
+    std::wstring FileTimeToPresetDate(unsigned long long value)
+    {
+        FILETIME ft = { static_cast<DWORD>(value & 0xFFFFFFFFULL), static_cast<DWORD>(value >> 32) };
+        SYSTEMTIME utc = {}, local = {};
+        if (!FileTimeToSystemTime(&ft, &utc) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local))
+            return CachePresetTimestampString();
+        wchar_t buf[32] = {};
+        swprintf_s(buf, L"%04d-%02d-%02d %02d:%02d",
+                   local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute);
+        return buf;
+    }
+
+    // Orphan profiles go to the Recycle Bin (recoverable) together with their gains.
+    void RecycleBiduleProfile(const std::wstring& path)
+    {
+        std::wstring from;
+        for (const std::wstring& p : { path, path + L".previous" })
+        {
+            if (CachePresetFileExists(p))
             {
-                content.resize(read);
-                ok = !content.empty();
-            }
-            else
-            {
-                content.clear();
+                from += p;
+                from.push_back(L'\0');
             }
         }
-        CloseHandle(h);
-        return ok;
+        if (from.empty())
+            return;
+        from.push_back(L'\0');
+        SHFILEOPSTRUCTW op = {};
+        op.wFunc = FO_DELETE;
+        op.pFrom = from.c_str();
+        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+        if (SHFileOperationW(&op) != 0 || CachePresetFileExists(path))
+            DeleteFileW(path.c_str());
+        MoveGainMemorySection(FileNameOfPath(path), std::wstring());
     }
 
-    bool WriteBiduleProfileBytes(const std::wstring& filePath, const std::string& content)
+    // Aligns the metadata with the files on disk when they were changed outside the
+    // bridge (e.g. caches / organ settings deleted by hand and rebuilt by Hauptwerk):
+    //  - presets whose parked files no longer exist are dropped (orphan profile recycled);
+    //  - when the active organ settings file was regenerated, the files in use are a
+    //    new preset: it takes the first free number, keeping the active Bidule profile.
+    // Returns true when the metadata changed.
+    bool ReconcilePresetsWithDisk(const std::wstring& uniqueOrganId, OrganPresetMeta& meta,
+                                  const std::set<int>& onDisk)
     {
-        HANDLE h = CreateFileW(filePath.c_str(), GENERIC_WRITE, 0,
-                               nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE)
-            return false;
-        DWORD written = 0;
-        bool ok = WriteFile(h, content.data(), static_cast<DWORD>(content.size()), &written, nullptr) &&
-                  written == content.size();
-        CloseHandle(h);
-        return ok;
+        bool changed = false;
+        std::wstring activeProfile = ResolveActiveBiduleProfilePath(uniqueOrganId);
+        for (auto it = meta.presets.begin(); it != meta.presets.end();)
+        {
+            int n = it->first;
+            if (n == meta.current || onDisk.count(n))
+            {
+                ++it;
+                continue;
+            }
+            std::wstring profile = GetPresetBiduleProfilePath(uniqueOrganId, n);
+            if (!profile.empty() && CachePresetFileExists(profile) &&
+                _wcsicmp(profile.c_str(), activeProfile.c_str()) != 0)
+                RecycleBiduleProfile(profile);
+            printf("[CachePreset] Organ %S: Preset%02d no longer has files on disk; removed.\n",
+                   uniqueOrganId.c_str(), n);
+            it = meta.presets.erase(it);
+            changed = true;
+        }
+
+        unsigned long long created = 0;
+        if (!GetFileCreationTime64(GetPresetFilePath(uniqueOrganId, PresetFile::Config, 0), created))
+            return changed;
+
+        CachePresetMeta& cm = meta.presets[meta.current];
+        bool regenerated;
+        if (cm.configCreated != 0)
+        {
+            regenerated = cm.configCreated != created;
+        }
+        else
+        {
+            // Not fingerprinted yet: the preset is stamped when it starts being used, so
+            // a settings file created well after that date belongs to a later rebuild.
+            const unsigned long long tolerance = 10ULL * 60ULL * 10000000ULL;
+            unsigned long long stamped = PresetDateToFileTime(cm.date);
+            regenerated = stamped != 0 && created > stamped + tolerance;
+        }
+        if (!regenerated)
+        {
+            if (cm.configCreated != created)
+            {
+                cm.configCreated = created;
+                changed = true;
+            }
+            return changed;
+        }
+
+        int old = meta.current;
+        meta.presets.erase(old);
+        int n = 1;
+        while (onDisk.count(n) ||
+               (n != old && CachePresetFileExists(GetPresetBiduleProfilePath(uniqueOrganId, n))))
+            ++n;
+        meta.current = n;
+        meta.presets[n] = { DefaultPresetName(n), FileTimeToPresetDate(created), created };
+        AdoptActiveBiduleProfileAsPreset(uniqueOrganId, n);
+        printf("[CachePreset] Organ %S: organ settings regenerated outside the bridge; Preset%02d replaced by Preset%02d.\n",
+               uniqueOrganId.c_str(), old, n);
+        return true;
     }
 
-    // Rewrites the internal comment-box displayName inside a .bidule snapshot so it
-    // reads "<organ name> - PresetNN". Works whether the current label is the plain
-    // organ name or already carries a (possibly different) " - PresetNN" suffix.
-    void SetBiduleProfilePresetLabel(const std::wstring& filePath, const std::wstring& organDisplayName,
-                                     int presetNumber)
+    int EnsureCurrentPreset(const std::wstring& uniqueOrganId, PresetMetaMap& all)
     {
-        if (filePath.empty() || organDisplayName.empty() || presetNumber <= 0)
-            return;
+        std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+        OrganPresetMeta& meta = all[NormalizeOrganKey(uniqueOrganId)];
+        if (meta.current > 0 && IsOrganPresetParked(uniqueOrganId))
+            return meta.current;
+        std::set<int> onDisk = ScanPresetNumbersOnDisk(uniqueOrganId);
+        if (meta.current > 0 && onDisk.count(meta.current) == 0)
+        {
+            if (ReconcilePresetsWithDisk(uniqueOrganId, meta, onDisk))
+                SerializeAndPersistPresetMeta(all);
+            return meta.current;
+        }
 
-        std::string content;
-        if (!ReadBiduleProfileBytes(filePath, content))
-            return;
+        CachePresetMeta activeMeta;
+        if (meta.current <= 0)
+        {
+            auto slot0 = meta.presets.find(0);
+            if (slot0 != meta.presets.end())
+                activeMeta = slot0->second;
+            for (auto it = meta.presets.begin(); it != meta.presets.end();)
+            {
+                if (it->first == 0 || onDisk.count(it->first) == 0)
+                    it = meta.presets.erase(it);
+                else
+                    ++it;
+            }
+        }
+        else
+        {
+            // Parked files with the current number exist (e.g. created by hand): the
+            // active files move to a new number so nothing is overwritten.
+            printf("[CachePreset] Organ %S: parked files already use Preset%02d; renumbering the preset in use.\n",
+                   uniqueOrganId.c_str(), meta.current);
+        }
 
-        std::string nameUtf8 = BiduleUtf8FromWide(CachePresetXmlEscapeAttr(organDisplayName));
-        wchar_t num[16] = {};
-        swprintf_s(num, L"Preset%02d", presetNumber);
-        std::string suffixUtf8 = BiduleUtf8FromWide(std::wstring(L" - ") + num);
+        std::wstring cacheId = MakeOrganCacheId(uniqueOrganId);
+        for (int p : onDisk)
+        {
+            std::wstring legacy = GetBiduleProfilesDirPath() + L"\\" + cacheId + PresetInfix(p) + L".bidule";
+            std::wstring target = GetPresetBiduleProfilePath(uniqueOrganId, p);
+            if (!target.empty() && CachePresetFileExists(legacy) && !CachePresetFileExists(target))
+                MoveBiduleProfile(legacy, target);
+        }
 
-        // Locate the displayName attribute that starts with the organ name.
-        const std::string prefix = "displayName=\"" + nameUtf8;
-        size_t pos = content.find(prefix);
-        if (pos == std::string::npos)
-            return;
-        size_t valueStart = pos + std::string("displayName=\"").size();
-        size_t closeQuote = content.find('"', valueStart);
-        if (closeQuote == std::string::npos)
-            return;
-
-        std::string desired = nameUtf8 + suffixUtf8;
-        std::string current = content.substr(valueStart, closeQuote - valueStart);
-        if (current == desired)
-            return; // already correct
-        content.replace(valueStart, closeQuote - valueStart, desired);
-        WriteBiduleProfileBytes(filePath, content);
+        int n = FindFirstFreePresetNumber(uniqueOrganId);
+        meta.current = n;
+        if (activeMeta.name.empty())
+            activeMeta.name = DefaultPresetName(n);
+        if (activeMeta.date.empty())
+            activeMeta.date = CachePresetTimestampString();
+        meta.presets[n] = activeMeta;
+        SerializeAndPersistPresetMeta(all);
+        printf("[CachePreset] Organ %S: CurrentPresetUsed = %02d.\n", uniqueOrganId.c_str(), n);
+        return n;
     }
 }
 
-int FindNextFreeCachePresetNumber(const std::wstring& uniqueOrganId)
+std::wstring GetHauptwerkLogFilePath()
 {
-    std::vector<int> used = ScanPresetNumbersOnDisk(uniqueOrganId);
-    std::set<int> s(used.begin(), used.end());
-    int n = 1;
-    while (s.count(n))
-        ++n;
-    return n;
+    std::wstring root = GetConfiguredHauptwerkUserDataRoot();
+    if (root.empty())
+        return {};
+    if (root.back() == L'\\' || root.back() == L'/')
+        root.pop_back();
+    return root + L"\\Config0-Logs\\HauptwerkLog.html";
 }
 
-std::vector<HauptwerkCachePreset> EnumerateCachePresets(const std::wstring& uniqueOrganId, bool& activeCacheExists)
+int GetCurrentCachePresetNumber(const std::wstring& uniqueOrganId)
+{
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+    PresetMetaMap all = ParseAllPresetMeta();
+    return EnsureCurrentPreset(uniqueOrganId, all);
+}
+
+std::wstring BuildCurrentPresetBiduleProfileFileName(const std::wstring& uniqueOrganId)
+{
+    return BuildPresetBiduleFileName(uniqueOrganId, GetCurrentCachePresetNumber(uniqueOrganId));
+}
+
+std::wstring GetCurrentCachePresetLabel(const std::wstring& uniqueOrganId)
+{
+    if (MakeOrganCacheId(uniqueOrganId).empty())
+        return {};
+    // Refreshed periodically: never wait for a preset operation in progress.
+    std::unique_lock<std::recursive_mutex> lock(PresetOpMutex(), std::try_to_lock);
+    PresetMetaMap all = ParseAllPresetMeta();
+    int cur = all[NormalizeOrganKey(uniqueOrganId)].current;
+    if (lock.owns_lock() || cur <= 0)
+        cur = EnsureCurrentPreset(uniqueOrganId, all);
+    if (cur <= 0)
+        return {};
+
+    std::wstring label = DefaultPresetName(cur);
+    const auto& presets = all[NormalizeOrganKey(uniqueOrganId)].presets;
+    auto it = presets.find(cur);
+    if (it != presets.end() && !it->second.name.empty() && it->second.name != label)
+        label += L" - " + it->second.name;
+    // The label is shown as " [label]" in Hauptwerk's title, which is parsed back.
+    for (wchar_t& c : label)
+    {
+        if (c == L'[') c = L'(';
+        else if (c == L']') c = L')';
+    }
+    return label;
+}
+
+std::vector<HauptwerkCachePreset> EnumerateCachePresets(const std::wstring& uniqueOrganId)
 {
     std::vector<HauptwerkCachePreset> result;
-    activeCacheExists = CachePresetFileExists(GetActiveCacheFilePath(uniqueOrganId));
-
-    std::vector<int> numbers = ScanPresetNumbersOnDisk(uniqueOrganId);
-    if (numbers.empty())
+    if (MakeOrganCacheId(uniqueOrganId).empty())
         return result;
 
-    auto all = ParseAllPresetMeta();
-    std::wstring key = NormalizeOrganKey(uniqueOrganId);
-    const std::map<int, CachePresetMeta>* metaMap = nullptr;
-    auto it = all.find(key);
-    if (it != all.end())
-        metaMap = &it->second;
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+    PresetMetaMap all = ParseAllPresetMeta();
+    int cur = EnsureCurrentPreset(uniqueOrganId, all);
+    std::wstring activeProfile = AdoptActiveBiduleProfileAsPreset(uniqueOrganId, cur);
+
+    std::set<int> numbers = ScanPresetNumbersOnDisk(uniqueOrganId);
+    numbers.insert(cur);
+    const OrganPresetMeta& meta = all[NormalizeOrganKey(uniqueOrganId)];
 
     for (int n : numbers)
     {
         HauptwerkCachePreset p;
         p.number = n;
-        p.filePath = GetPresetCacheFilePath(uniqueOrganId, n);
-        if (metaMap)
+        p.isCurrent = (n == cur);
+        int slot = p.isCurrent ? 0 : n;
+        p.filePath = GetPresetFilePath(uniqueOrganId, PresetFile::Cache, slot);
+        p.hasCache = CachePresetFileExists(p.filePath);
+        p.hasConfig = CachePresetFileExists(GetPresetFilePath(uniqueOrganId, PresetFile::Config, slot));
+        p.hasBiduleProfile = p.isCurrent
+            ? (!activeProfile.empty() && CachePresetFileExists(activeProfile))
+            : CachePresetFileExists(GetPresetBiduleProfilePath(uniqueOrganId, n));
+        auto mi = meta.presets.find(n);
+        if (mi != meta.presets.end())
         {
-            auto mi = metaMap->find(n);
-            if (mi != metaMap->end())
-            {
-                p.name = mi->second.name;
-                p.date = mi->second.date;
-            }
+            p.name = mi->second.name;
+            p.date = mi->second.date;
         }
+        if (p.name.empty())
+            p.name = DefaultPresetName(n);
         result.push_back(p);
     }
     return result;
 }
 
-bool SaveActiveCacheAsPreset(const std::wstring& uniqueOrganId, const std::wstring& descriptiveName,
-                             int& outPresetNumber, std::wstring& errorMessage)
+bool ParkActivePresetForRebuild(const std::wstring& uniqueOrganId, int& outParkedNumber, std::wstring& errorMessage)
 {
-    outPresetNumber = 0;
-    std::wstring activePath = GetActiveCacheFilePath(uniqueOrganId);
-    if (activePath.empty())
+    outParkedNumber = 0;
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+    PresetMetaMap all = ParseAllPresetMeta();
+    int cur = EnsureCurrentPreset(uniqueOrganId, all);
+
+    std::wstring activeCache = GetPresetFilePath(uniqueOrganId, PresetFile::Cache, 0);
+    std::wstring activeConfig = GetPresetFilePath(uniqueOrganId, PresetFile::Config, 0);
+    std::wstring activeBackup = GetPresetFilePath(uniqueOrganId, PresetFile::Backup, 0);
+    if (activeCache.empty() || activeConfig.empty())
     {
-        errorMessage = L"Cache folder or organ ID could not be resolved.";
-        return false;
-    }
-    if (!CachePresetFileExists(activePath))
-    {
-        errorMessage = L"The active cache file does not exist for this organ.";
+        errorMessage = L"Hauptwerk folders or organ ID could not be resolved.";
         return false;
     }
 
-    int number = FindNextFreeCachePresetNumber(uniqueOrganId);
-    std::wstring presetPath = GetPresetCacheFilePath(uniqueOrganId, number);
-    if (presetPath.empty())
+    bool hasCache = CachePresetFileExists(activeCache);
+    bool hasConfig = CachePresetFileExists(activeConfig);
+    if (!hasCache && !hasConfig)
     {
-        errorMessage = L"Could not build the preset file path.";
-        return false;
+        errorMessage = L"No active cache or organ settings file to preserve.";
+        return true;
     }
 
-    if (!MoveFileW(activePath.c_str(), presetPath.c_str()))
+    std::wstring presetCache = GetPresetFilePath(uniqueOrganId, PresetFile::Cache, cur);
+    std::wstring presetConfig = GetPresetFilePath(uniqueOrganId, PresetFile::Config, cur);
+    std::wstring presetBackup = GetPresetFilePath(uniqueOrganId, PresetFile::Backup, cur);
+
+    if (hasConfig && !MoveFileWithRetry(activeConfig, presetConfig, 0, 3000))
     {
-        wchar_t buf[128] = {};
-        swprintf_s(buf, L"Rename failed (error %lu). The organ may still be loaded.", GetLastError());
+        wchar_t buf[160] = {};
+        swprintf_s(buf, L"Could not park the organ settings file (error %lu).", GetLastError());
         errorMessage = buf;
         return false;
     }
-
-    // Persist metadata.
-    auto all = ParseAllPresetMeta();
-    std::wstring key = NormalizeOrganKey(uniqueOrganId);
-    CachePresetMeta m;
-    m.name = descriptiveName.empty() ? (L"Preset " + std::to_wstring(number)) : descriptiveName;
-    m.date = CachePresetTimestampString();
-    all[key][number] = m;
-    // The active cache has become a preset; clear its remembered name (slot 0).
+    if (hasCache && !MoveFileWithRetry(activeCache, presetCache, 0, 3000))
     {
-        auto kit = all.find(key);
-        if (kit != all.end())
-            kit->second.erase(0);
-    }
-    SerializeAndPersistPresetMeta(all);
-
-    // Snapshot the organ's current Bidule profile into the preset so that
-    // restoring this preset later also restores its audio/routing setup.
-    // Copy (not move): the active profile must remain in use for the organ.
-    {
-        std::wstring activeProfile = ResolveActiveBiduleProfilePath(uniqueOrganId);
-        if (BiduleProfileFileExists(activeProfile))
-        {
-            std::wstring presetProfile = GetPresetBiduleProfilePath(uniqueOrganId, number);
-            if (!presetProfile.empty())
-            {
-                if (CopyFileW(activeProfile.c_str(), presetProfile.c_str(), FALSE))
-                    SetBiduleProfilePresetLabel(presetProfile, GetOrganDisplayNameById(uniqueOrganId), number);
-            }
-        }
-    }
-
-    outPresetNumber = number;
-    return true;
-}
-
-bool RollbackPreservedCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage)
-{
-    // Reverse of SaveActiveCacheAsPreset: rename the preset file back to the
-    // active (unsuffixed) cache name. Used when the user cancels the Hauptwerk
-    // "Rank Audio/Memory Options and Routing" dialog, so no overwrite occurred
-    // and the original active cache must be restored.
-    if (presetNumber <= 0)
-    {
-        errorMessage = L"Invalid preset number for rollback.";
-        return false;
-    }
-
-    std::wstring presetPath = GetPresetCacheFilePath(uniqueOrganId, presetNumber);
-    if (presetPath.empty() || !CachePresetFileExists(presetPath))
-    {
-        errorMessage = L"The preserved preset file no longer exists.";
-        return false;
-    }
-
-    std::wstring activePath = GetActiveCacheFilePath(uniqueOrganId);
-    if (activePath.empty())
-    {
-        errorMessage = L"Cache folder or organ ID could not be resolved.";
-        return false;
-    }
-
-    // If Hauptwerk already recreated an active cache, do not overwrite it.
-    if (CachePresetFileExists(activePath))
-    {
-        errorMessage = L"An active cache already exists; rollback skipped.";
-        return false;
-    }
-
-    if (!MoveFileW(presetPath.c_str(), activePath.c_str()))
-    {
-        wchar_t buf[128] = {};
-        swprintf_s(buf, L"Rollback rename failed (error %lu).", GetLastError());
+        wchar_t buf[160] = {};
+        swprintf_s(buf, L"Could not park the cache file (error %lu).", GetLastError());
         errorMessage = buf;
+        if (hasConfig)
+            MoveFileWithRetry(presetConfig, activeConfig, 0, 3000);
         return false;
     }
+    if (CachePresetFileExists(activeBackup))
+        CopyFileW(activeBackup.c_str(), presetBackup.c_str(), FALSE);
 
-    // Reverse the Bidule profile snapshot taken during preservation: the snapshot
-    // simply becomes obsolete, so drop it (the organ's active profile was never
-    // changed during preservation, only copied).
-    {
-        std::wstring presetProfile = GetPresetBiduleProfilePath(uniqueOrganId, presetNumber);
-        if (BiduleProfileFileExists(presetProfile))
-            DeleteFileW(presetProfile.c_str());
-    }
-
-    // Restore metadata: move the preset's name back to the active slot (0) and
-    // drop the preset slot that no longer has a file.
-    auto all = ParseAllPresetMeta();
-    std::wstring key = NormalizeOrganKey(uniqueOrganId);
-    auto kit = all.find(key);
-    if (kit != all.end())
-    {
-        auto mi = kit->second.find(presetNumber);
-        if (mi != kit->second.end())
-        {
-            // Only restore a real (user) name, not the auto-generated placeholder.
-            if (!mi->second.name.empty() &&
-                mi->second.name.compare(0, 10, L"Auto-saved") != 0)
-            {
-                CachePresetMeta activeMeta;
-                activeMeta.name = mi->second.name;
-                activeMeta.date = mi->second.date;
-                kit->second[0] = activeMeta;
-            }
-            kit->second.erase(presetNumber);
-        }
-    }
-    SerializeAndPersistPresetMeta(all);
-
+    SetOrganPresetParked(uniqueOrganId, true);
+    outParkedNumber = cur;
     return true;
 }
 
-bool RestoreCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage)
+bool CommitRebuiltPreset(const std::wstring& uniqueOrganId, int parkedNumber, int& outNewNumber)
 {
-    bool ignored = false;
-    return RestoreCachePreset(uniqueOrganId, presetNumber, errorMessage, ignored);
+    outNewNumber = 0;
+    if (parkedNumber <= 0)
+        return false;
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+    SetOrganPresetParked(uniqueOrganId, false);
+
+    // The parked preset keeps its Bidule profile under its own preset name; the
+    // new preset starts from the Default profile and is saved at unload.
+    AdoptActiveBiduleProfileAsPreset(uniqueOrganId, parkedNumber);
+    SaveInstalledOrganBiduleProfile(uniqueOrganId, L"");
+
+    PresetMetaMap all = ParseAllPresetMeta();
+    OrganPresetMeta& meta = all[NormalizeOrganKey(uniqueOrganId)];
+    if (meta.presets.find(parkedNumber) == meta.presets.end())
+        meta.presets[parkedNumber] = { DefaultPresetName(parkedNumber), CachePresetTimestampString() };
+
+    int n = FindFirstFreePresetNumber(uniqueOrganId);
+    meta.current = n;
+    meta.presets[n] = { DefaultPresetName(n), CachePresetTimestampString() };
+    SerializeAndPersistPresetMeta(all);
+    outNewNumber = n;
+    return true;
 }
 
-bool RestoreCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage,
-                        bool& outBiduleProfileRestored)
+bool RollbackParkedPreset(const std::wstring& uniqueOrganId, int parkedNumber, int committedNumber,
+                          std::wstring& errorMessage)
 {
-    outBiduleProfileRestored = false;
-    std::wstring presetPath = GetPresetCacheFilePath(uniqueOrganId, presetNumber);
-    if (presetPath.empty() || !CachePresetFileExists(presetPath))
+    if (parkedNumber <= 0)
+        return true;
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+
+    std::wstring activeCache = GetPresetFilePath(uniqueOrganId, PresetFile::Cache, 0);
+    std::wstring activeConfig = GetPresetFilePath(uniqueOrganId, PresetFile::Config, 0);
+    std::wstring presetCache = GetPresetFilePath(uniqueOrganId, PresetFile::Cache, parkedNumber);
+    std::wstring presetConfig = GetPresetFilePath(uniqueOrganId, PresetFile::Config, parkedNumber);
+    std::wstring presetBackup = GetPresetFilePath(uniqueOrganId, PresetFile::Backup, parkedNumber);
+
+    if (committedNumber > 0 && (CachePresetFileExists(activeCache) || CachePresetFileExists(activeConfig)))
     {
-        errorMessage = L"The selected preset file does not exist.";
+        errorMessage = L"Hauptwerk already wrote files for the new preset; it is kept.";
         return false;
     }
-    std::wstring activePath = GetActiveCacheFilePath(uniqueOrganId);
-    if (activePath.empty())
-    {
-        errorMessage = L"Cache folder or organ ID could not be resolved.";
-        return false;
-    }
 
-    auto all = ParseAllPresetMeta();
-    std::wstring key = NormalizeOrganKey(uniqueOrganId);
-
-    // The descriptive name of the preset we are about to promote; it will become
-    // the active cache's name so the name follows the content, not the slot number.
-    std::wstring promotedName;
-    std::wstring promotedDate;
+    bool ok = true;
+    if (CachePresetFileExists(presetCache))
     {
-        auto kit = all.find(key);
-        if (kit != all.end())
+        // An aborted rebuild may leave an incomplete cache behind.
+        if (CachePresetFileExists(activeCache))
+            DeleteFileW(activeCache.c_str());
+        if (!MoveFileWithRetry(presetCache, activeCache, 0, 5000))
         {
-            auto mi = kit->second.find(presetNumber);
-            if (mi != kit->second.end())
-            {
-                promotedName = mi->second.name;
-                promotedDate = mi->second.date;
-            }
-        }
-    }
-
-    // Step 1: archive the current active cache (if any) into a new free preset slot so nothing is lost.
-    int archivedActiveNumber = 0;
-    if (CachePresetFileExists(activePath))
-    {
-        int archiveNumber = FindNextFreeCachePresetNumber(uniqueOrganId);
-        std::wstring archivePath = GetPresetCacheFilePath(uniqueOrganId, archiveNumber);
-        if (archivePath.empty() || !MoveFileW(activePath.c_str(), archivePath.c_str()))
-        {
-            wchar_t buf[128] = {};
-            swprintf_s(buf, L"Failed to archive the active cache (error %lu).", GetLastError());
+            wchar_t buf[160] = {};
+            swprintf_s(buf, L"Could not restore the cache file (error %lu).", GetLastError());
             errorMessage = buf;
-            return false;
+            ok = false;
         }
-        archivedActiveNumber = archiveNumber;
-        // Preserve the active cache's own remembered name (slot 0) if present,
-        // so renaming a loaded preset is not lost when it is later archived.
-        CachePresetMeta m;
-        std::wstring activeName;
-        auto kit = all.find(key);
-        if (kit != all.end())
-        {
-            auto ai = kit->second.find(0);
-            if (ai != kit->second.end() && !ai->second.name.empty())
-                activeName = ai->second.name;
-        }
-        m.name = activeName.empty() ? (L"Auto-archived " + CachePresetTimestampString()) : activeName;
-        m.date = CachePresetTimestampString();
-        all[key][archiveNumber] = m;
     }
-
-    // Step 2: promote the selected preset to the active (unsuffixed) cache name.
-    if (!MoveFileW(presetPath.c_str(), activePath.c_str()))
+    if (CachePresetFileExists(presetConfig) &&
+        !MoveFileWithRetry(presetConfig, activeConfig, MOVEFILE_REPLACE_EXISTING, 5000))
     {
-        wchar_t buf[128] = {};
-        swprintf_s(buf, L"Failed to promote the preset to the active cache (error %lu).", GetLastError());
+        wchar_t buf[160] = {};
+        swprintf_s(buf, L"Could not restore the organ settings file (error %lu).", GetLastError());
         errorMessage = buf;
+        ok = false;
+    }
+    if (ok && CachePresetFileExists(presetBackup))
+        DeleteFileW(presetBackup.c_str());
+
+    if (committedNumber > 0)
+    {
+        PresetMetaMap all = ParseAllPresetMeta();
+        OrganPresetMeta& meta = all[NormalizeOrganKey(uniqueOrganId)];
+        meta.current = parkedNumber;
+        meta.presets.erase(committedNumber);
+        SerializeAndPersistPresetMeta(all);
+        std::wstring profile = GetPresetBiduleProfilePath(uniqueOrganId, parkedNumber);
+        if (CachePresetFileExists(profile))
+            SaveInstalledOrganBiduleProfile(uniqueOrganId, FileNameOfPath(profile));
+    }
+    if (ok)
+        SetOrganPresetParked(uniqueOrganId, false);
+    return ok;
+}
+
+bool SwitchToCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage,
+                         std::wstring& warningMessage)
+{
+    warningMessage.clear();
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+    PresetMetaMap all = ParseAllPresetMeta();
+    int cur = EnsureCurrentPreset(uniqueOrganId, all);
+    if (presetNumber == cur)
+    {
+        errorMessage = L"This preset is already in use.";
         return false;
     }
 
-    // The promoted preset slot is now gone; drop its metadata, and record its name
-    // as the active cache's name (slot 0) so it follows the content.
-    auto it = all.find(key);
-    if (it != all.end())
-        it->second.erase(presetNumber);
-    if (!promotedName.empty())
+    std::wstring aCache = GetPresetFilePath(uniqueOrganId, PresetFile::Cache, 0);
+    std::wstring aConfig = GetPresetFilePath(uniqueOrganId, PresetFile::Config, 0);
+    std::wstring aBackup = GetPresetFilePath(uniqueOrganId, PresetFile::Backup, 0);
+    std::wstring cCache = GetPresetFilePath(uniqueOrganId, PresetFile::Cache, cur);
+    std::wstring cConfig = GetPresetFilePath(uniqueOrganId, PresetFile::Config, cur);
+    std::wstring cBackup = GetPresetFilePath(uniqueOrganId, PresetFile::Backup, cur);
+    std::wstring tCache = GetPresetFilePath(uniqueOrganId, PresetFile::Cache, presetNumber);
+    std::wstring tConfig = GetPresetFilePath(uniqueOrganId, PresetFile::Config, presetNumber);
+    std::wstring tBackup = GetPresetFilePath(uniqueOrganId, PresetFile::Backup, presetNumber);
+    if (aCache.empty() || aConfig.empty())
     {
-        CachePresetMeta activeMeta;
-        activeMeta.name = promotedName;
-        activeMeta.date = promotedDate.empty() ? CachePresetTimestampString() : promotedDate;
-        all[key][0] = activeMeta;
+        errorMessage = L"Hauptwerk folders or organ ID could not be resolved.";
+        return false;
     }
-    else
+
+    bool targetHasCache = CachePresetFileExists(tCache);
+    bool targetHasConfig = CachePresetFileExists(tConfig);
+    if (!targetHasCache && !targetHasConfig)
     {
-        // No name known; clear any stale active-cache name.
-        auto kit = all.find(key);
-        if (kit != all.end())
-            kit->second.erase(0);
+        errorMessage = L"The selected preset has no files on disk.";
+        return false;
     }
-    SerializeAndPersistPresetMeta(all);
 
-    // Step 3: swap the Bidule profiles in parallel with the cache files so the
-    // audio/routing configuration follows the restored preset. Each preset is
-    // independent: if the restored preset has no associated profile, we clear the
-    // organ's profile association so the next load behaves like an organ without a
-    // profile (balloon + Default.bidule + rename + save-on-close).
+    AdoptActiveBiduleProfileAsPreset(uniqueOrganId, cur);
+
+    struct MoveStep { std::wstring from, to; };
+    std::vector<MoveStep> done;
+    bool copiedConfig = false;
+    auto move = [&done](const std::wstring& from, const std::wstring& to) -> bool
     {
-        std::wstring activeProfile = ResolveActiveBiduleProfilePath(uniqueOrganId);
-        std::wstring presetProfile = GetPresetBiduleProfilePath(uniqueOrganId, presetNumber);
-        std::wstring organName = GetOrganDisplayNameById(uniqueOrganId);
+        if (!MoveFileWithRetry(from, to, 0, 10000))
+            return false;
+        done.push_back({ from, to });
+        return true;
+    };
+    auto fail = [&](const wchar_t* what) -> bool
+    {
+        DWORD e = GetLastError();
+        for (auto it = done.rbegin(); it != done.rend(); ++it)
+            MoveFileWithRetry(it->to, it->from, 0, 5000);
+        if (copiedConfig)
+            DeleteFileW(cConfig.c_str());
+        wchar_t buf[256] = {};
+        swprintf_s(buf, L"%s (error %lu). Nothing was changed.", what, e);
+        errorMessage = buf;
+        return false;
+    };
 
-        // Archive the current active profile alongside the archived active cache,
-        // but never archive the shared Default template (it is not a real profile).
-        if (archivedActiveNumber > 0 && BiduleProfileFileExists(activeProfile) &&
-            !IsDefaultBiduleProfilePath(activeProfile))
+    // 1. Park the files of the preset in use.
+    if (CachePresetFileExists(aConfig))
+    {
+        if (targetHasConfig)
         {
-            std::wstring archiveProfile = GetPresetBiduleProfilePath(uniqueOrganId, archivedActiveNumber);
-            if (!archiveProfile.empty())
-            {
-                if (CopyFileW(activeProfile.c_str(), archiveProfile.c_str(), FALSE))
-                    SetBiduleProfilePresetLabel(archiveProfile, organName, archivedActiveNumber);
-            }
-        }
-
-        if (BiduleProfileFileExists(presetProfile) && !activeProfile.empty())
-        {
-            // The preset has an associated profile: promote it onto the organ's
-            // active profile and strip the "- PresetNN" suffix.
-            if (CopyFileW(presetProfile.c_str(), activeProfile.c_str(), FALSE))
-            {
-                // Keep the "- PresetNN" label on the now-active profile so Bidule
-                // shows which preset is currently loaded.
-                SetBiduleProfilePresetLabel(activeProfile, organName, presetNumber);
-                DeleteFileW(presetProfile.c_str());
-                outBiduleProfileRestored = true;
-            }
+            if (!move(aConfig, cConfig))
+                return fail(L"Could not park the active organ settings file");
         }
         else
         {
-            // No profile associated with this preset. Clear the organ's profile
-            // association so the next organ load uses Default.bidule (with balloon,
-            // internal rename, and save-on-close), exactly like an unconfigured organ.
-            SaveInstalledOrganBiduleProfile(uniqueOrganId, L"");
-            outBiduleProfileRestored = false;
+            // Preset of the old cache-only scheme: it keeps using the current
+            // settings, which also stay archived with the preset in use.
+            copiedConfig = CopyFileW(aConfig.c_str(), cConfig.c_str(), TRUE) != FALSE;
+            warningMessage = L"The selected preset only has a cache file (older format). The current organ settings "
+                             L"were kept, so Hauptwerk may rebuild the cache on the next load.";
         }
     }
+    if (CachePresetFileExists(aCache) && !move(aCache, cCache))
+        return fail(L"Could not park the active cache file (is the organ still loaded?)");
 
+    // 2. Promote the selected preset.
+    if (targetHasConfig && !move(tConfig, aConfig))
+        return fail(L"Could not activate the organ settings file of the preset");
+    if (targetHasCache && !move(tCache, aCache))
+        return fail(L"Could not activate the cache file of the preset");
+
+    // 3. Backups: the parked preset keeps a copy, the promoted preset brings its own.
+    if (CachePresetFileExists(aBackup))
+        CopyFileW(aBackup.c_str(), cBackup.c_str(), FALSE);
+    if (targetHasConfig)
+    {
+        if (CachePresetFileExists(tBackup))
+            MoveFileExW(tBackup.c_str(), aBackup.c_str(), MOVEFILE_REPLACE_EXISTING);
+        else
+            CopyFileW(aConfig.c_str(), aBackup.c_str(), FALSE);
+    }
+
+    OrganPresetMeta& meta = all[NormalizeOrganKey(uniqueOrganId)];
+    meta.current = presetNumber;
+    if (meta.presets.find(presetNumber) == meta.presets.end())
+        meta.presets[presetNumber] = { DefaultPresetName(presetNumber), CachePresetTimestampString() };
+    SerializeAndPersistPresetMeta(all);
+
+    // Bidule follows the preset; without a saved profile the Default flow is used.
+    std::wstring profile = GetPresetBiduleProfilePath(uniqueOrganId, presetNumber);
+    SaveInstalledOrganBiduleProfile(uniqueOrganId, CachePresetFileExists(profile) ? FileNameOfPath(profile) : L"");
+    printf("[CachePreset] Organ %S: switched from Preset%02d to Preset%02d.\n", uniqueOrganId.c_str(), cur, presetNumber);
     return true;
 }
 
 bool DeleteCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage)
 {
-    std::wstring presetPath = GetPresetCacheFilePath(uniqueOrganId, presetNumber);
-    if (presetPath.empty() || !CachePresetFileExists(presetPath))
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+    PresetMetaMap all = ParseAllPresetMeta();
+    int cur = EnsureCurrentPreset(uniqueOrganId, all);
+    if (presetNumber == cur)
     {
-        errorMessage = L"The selected preset file does not exist.";
+        errorMessage = L"The preset in use cannot be deleted. Load another preset first.";
         return false;
     }
-    if (!DeleteFileW(presetPath.c_str()))
+
+    for (PresetFile kind : { PresetFile::Cache, PresetFile::Config, PresetFile::Backup })
     {
-        wchar_t buf[128] = {};
-        swprintf_s(buf, L"Failed to delete the preset file (error %lu).", GetLastError());
-        errorMessage = buf;
-        return false;
+        std::wstring path = GetPresetFilePath(uniqueOrganId, kind, presetNumber);
+        if (CachePresetFileExists(path) && !DeleteFileW(path.c_str()))
+        {
+            wchar_t buf[160] = {};
+            swprintf_s(buf, L"Failed to delete '%s' (error %lu).", FileNameOfPath(path).c_str(), GetLastError());
+            errorMessage = buf;
+            return false;
+        }
     }
-    // Delete the matching Bidule profile snapshot, if any.
-    {
-        std::wstring presetProfile = GetPresetBiduleProfilePath(uniqueOrganId, presetNumber);
-        if (BiduleProfileFileExists(presetProfile))
-            DeleteFileW(presetProfile.c_str());
-    }
-    auto all = ParseAllPresetMeta();
-    std::wstring key = NormalizeOrganKey(uniqueOrganId);
-    auto it = all.find(key);
-    if (it != all.end())
-        it->second.erase(presetNumber);
+
+    std::wstring profile = GetPresetBiduleProfilePath(uniqueOrganId, presetNumber);
+    if (CachePresetFileExists(profile))
+        DeleteBiduleProfile(profile);
+
+    all[NormalizeOrganKey(uniqueOrganId)].presets.erase(presetNumber);
     SerializeAndPersistPresetMeta(all);
     return true;
 }
 
 bool RenameCachePreset(const std::wstring& uniqueOrganId, int presetNumber, const std::wstring& newName)
 {
-    auto all = ParseAllPresetMeta();
-    std::wstring key = NormalizeOrganKey(uniqueOrganId);
-    CachePresetMeta& m = all[key][presetNumber];
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+    PresetMetaMap all = ParseAllPresetMeta();
+    CachePresetMeta& m = all[NormalizeOrganKey(uniqueOrganId)].presets[presetNumber];
     m.name = newName;
     if (m.date.empty())
         m.date = CachePresetTimestampString();
     SerializeAndPersistPresetMeta(all);
     return true;
-}
-
-std::wstring GetActiveCacheName(const std::wstring& uniqueOrganId)
-{
-    auto all = ParseAllPresetMeta();
-    std::wstring key = NormalizeOrganKey(uniqueOrganId);
-    auto kit = all.find(key);
-    if (kit != all.end())
-    {
-        auto ai = kit->second.find(0);
-        if (ai != kit->second.end())
-            return ai->second.name;
-    }
-    return {};
 }
 
 bool LoadHauptwerkAppPath(std::wstring& path)
@@ -6998,10 +7550,12 @@ int BuildOrganStopMappings(const std::wstring& uniqueOrganId)
         organBlock += L"      </Organ>\r\n";
     }
 
+    EnsureStreamDeckSettingsLoaded();
     s_cachedOrganStopMappings = NormalizeOrganStopMappingsSection(MergeOrganStopMappingsSection(
         s_cachedOrganStopMappings,
         uniqueOrganId,
         organBlock));
+    s_organStopMappingsCacheValid = true;
 
     // Persist to Settings.xml by re-triggering a write with current settings
     bool routerEnabled = false; LoadMidiRouterEnabled(routerEnabled);
@@ -7134,10 +7688,12 @@ bool ResetOrganSwitchInputOutput(const std::wstring& uniqueOrganId)
     printf("[ResetStopMappings] Successfully updated %S (%lu bytes written).\n", configPath.c_str(), written);
 
     // ── Clear mappings from Settings.xml cache ────────────────────────────
+    EnsureStreamDeckSettingsLoaded();
     s_cachedOrganStopMappings = NormalizeOrganStopMappingsSection(MergeOrganStopMappingsSection(
         s_cachedOrganStopMappings,
         uniqueOrganId,
         L""));
+    s_organStopMappingsCacheValid = true;
 
     // ── Clear switch states from memory and Settings.xml cache ────────────
     EnsureSwitchStateMemLock();
@@ -7382,6 +7938,215 @@ bool EnsureOrganSwitchOutputDevices(const std::wstring& uniqueOrganId)
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Config_patch: ready-made SysFunction ObjectList blocks merged into the organ settings file
+// ---------------------------------------------------------------------------
+
+struct ConfigPatchBlock
+{
+    std::wstring objectType;
+    const wchar_t* deviceTag;              // tag holding the MIDI input device hardware ID
+    std::map<int, std::wstring> nodes;     // keyed by <a>
+};
+
+static std::wstring GetExeDirPath()
+{
+    wchar_t buf[MAX_PATH] = {};
+    DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    std::wstring path(buf, n);
+    size_t slash = path.find_last_of(L"\\/");
+    return (slash == std::wstring::npos) ? std::wstring() : path.substr(0, slash);
+}
+
+// Device hardware IDs differ per PC, so the ID the template was exported with (or the
+// {BRIDGE_IN} placeholder) is replaced with the local AhlbornBridge Virtual Port (B) ID.
+static std::wstring SetConfigPatchNodeDevice(std::wstring node, const wchar_t* deviceTag, const std::wstring& hwId)
+{
+    const std::wstring placeholder = L"{BRIDGE_IN}";
+    for (size_t p = node.find(placeholder); p != std::wstring::npos; p = node.find(placeholder, p + hwId.size()))
+        node.replace(p, placeholder.size(), hwId);
+    const std::wstring open = std::wstring(L"<") + deviceTag + L">";
+    const std::wstring close = std::wstring(L"</") + deviceTag + L">";
+    size_t s = node.find(open);
+    size_t e = (s == std::wstring::npos) ? std::wstring::npos : node.find(close, s + open.size());
+    if (e != std::wstring::npos)
+        node.replace(s + open.size(), e - s - open.size(), hwId);
+    return node;
+}
+
+// Reads <objectType>.xml from %APPDATA%\AhlbornBridge2\Config_patch, falling back to the
+// Config_patch folder next to the executable.
+static bool LoadConfigPatchBlock(ConfigPatchBlock& block, const std::wstring& hwId)
+{
+    const std::wstring fileName = L"\\Config_patch\\" + block.objectType + L".xml";
+    std::wstring text;
+    std::wstring source;
+    for (const std::wstring& root : { GetSettingsDirPath(), GetExeDirPath() })
+    {
+        if (root.empty())
+            continue;
+        text = ReadFileAsWideString(root + fileName);
+        if (!text.empty())
+        {
+            source = root + fileName;
+            break;
+        }
+    }
+    if (text.empty())
+        return false;
+
+    std::wstring body;
+    if (!ExtractObjectListSection(text, block.objectType, body))
+        body = text;
+
+    size_t pos = 0;
+    while (true)
+    {
+        size_t oStart = body.find(L"<o>", pos);
+        if (oStart == std::wstring::npos)
+            break;
+        size_t oEnd = body.find(L"</o>", oStart);
+        if (oEnd == std::wstring::npos)
+            break;
+        pos = oEnd + 4;
+        std::wstring node = body.substr(oStart, pos - oStart);
+        UINT a = 0;
+        if (TryGetTagValue(node, L"<a>", L"</a>", a))
+            block.nodes[static_cast<int>(a)] = SetConfigPatchNodeDevice(node, block.deviceTag, hwId);
+    }
+    printf("[ConfigPatch] %S: %zu node(s) from %S\n", block.objectType.c_str(), block.nodes.size(), source.c_str());
+    return !block.nodes.empty();
+}
+
+// Replaces the nodes of an ObjectList with the targets that share their <a> id; targets the
+// list lacks are appended only when they carry an assignment. Returns false if the list is missing.
+static bool MergeObjectListNodes(std::wstring& configXml, const std::wstring& objectType,
+                                 const std::map<int, std::wstring>& targets, size_t& changed)
+{
+    const std::wstring openTag = L"<ObjectList ObjectType=\"" + objectType + L"\">";
+    size_t listStart = configXml.find(openTag);
+    if (listStart == std::wstring::npos)
+        return false;
+    size_t contentStart = listStart + openTag.size();
+    size_t listEnd = configXml.find(L"</ObjectList>", contentStart);
+    if (listEnd == std::wstring::npos)
+        return false;
+
+    const std::wstring section = configXml.substr(contentStart, listEnd - contentStart);
+    std::wstring merged;
+    merged.reserve(section.size() + 1024);
+    std::set<int> seen;
+    size_t pos = 0;
+    while (pos < section.size())
+    {
+        size_t oStart = section.find(L"<o>", pos);
+        size_t oEnd = (oStart == std::wstring::npos) ? std::wstring::npos : section.find(L"</o>", oStart);
+        if (oEnd == std::wstring::npos)
+        {
+            merged.append(section, pos, std::wstring::npos);
+            break;
+        }
+        merged.append(section, pos, oStart - pos);
+        pos = oEnd + 4;
+        std::wstring node = section.substr(oStart, pos - oStart);
+        UINT a = 0;
+        auto it = TryGetTagValue(node, L"<a>", L"</a>", a) ? targets.find(static_cast<int>(a)) : targets.end();
+        if (it != targets.end())
+        {
+            seen.insert(it->first);
+            if (node != it->second)
+            {
+                node = it->second;
+                ++changed;
+            }
+        }
+        merged += node;
+    }
+
+    for (const auto& [a, node] : targets)
+    {
+        if (seen.count(a) || node == L"<o><a>" + std::to_wstring(a) + L"</a></o>")
+            continue;
+        if (!merged.empty() && merged.back() == L'\n')
+            merged += node + L"\r\n";
+        else
+            merged += L"\r\n" + node;
+        ++changed;
+    }
+
+    configXml = configXml.substr(0, contentStart) + merged + configXml.substr(listEnd);
+    return true;
+}
+
+static std::wstring HashConfigPatch(const std::wstring& text)
+{
+    unsigned long long h = 1469598103934665603ULL;
+    for (wchar_t c : text)
+    {
+        h ^= static_cast<unsigned long long>(c);
+        h *= 1099511628211ULL;
+    }
+    wchar_t buf[24];
+    swprintf_s(buf, L"%016llX", h);
+    return buf;
+}
+
+static unsigned long long GetFileLastWriteTime64(const std::wstring& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fad = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad))
+        return 0;
+    return (static_cast<unsigned long long>(fad.ftLastWriteTime.dwHighDateTime) << 32) | fad.ftLastWriteTime.dwLowDateTime;
+}
+
+static bool WriteWideStringAsUtf8File(const std::wstring& path, const std::wstring& text)
+{
+    int utf8Size = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (utf8Size <= 0)
+        return false;
+    std::string utf8(utf8Size - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, utf8.data(), utf8Size, nullptr, nullptr);
+
+    HANDLE fh = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE)
+        return false;
+    DWORD written = 0;
+    BOOL ok = WriteFile(fh, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+    CloseHandle(fh);
+    return ok && written == utf8.size();
+}
+
+static std::wstring FindOrganConfigPatchRecord(const std::wstring& organKey)
+{
+    const std::wstring idAttr = L"<Organ id=\"" + organKey + L"\"";
+    size_t s = s_cachedOrganConfigPatch.find(idAttr);
+    if (s == std::wstring::npos)
+        return {};
+    size_t e = s_cachedOrganConfigPatch.find(L"/>", s);
+    return (e == std::wstring::npos) ? std::wstring() : s_cachedOrganConfigPatch.substr(s, e + 2 - s);
+}
+
+// Returns true when the cached section changed.
+static bool UpsertOrganConfigPatchRecord(const std::wstring& organKey, const std::wstring& record)
+{
+    std::wstring& cache = s_cachedOrganConfigPatch;
+    const std::wstring line = L"      " + record + L"\r\n";
+    size_t s = cache.find(L"<Organ id=\"" + organKey + L"\"");
+    if (s == std::wstring::npos)
+    {
+        cache += line;
+        return true;
+    }
+    size_t lineStart = cache.rfind(L'\n', s);
+    lineStart = (lineStart == std::wstring::npos) ? 0 : lineStart + 1;
+    size_t lineEnd = cache.find(L'\n', s);
+    lineEnd = (lineEnd == std::wstring::npos) ? cache.size() : lineEnd + 1;
+    if (cache.compare(lineStart, lineEnd - lineStart, line) == 0)
+        return false;
+    cache.replace(lineStart, lineEnd - lineStart, line);
+    return true;
+}
+
 bool EnsureOrganSysFunctionSwitchInputs(const std::wstring& uniqueOrganId)
 {
     if (uniqueOrganId.empty())
@@ -7451,6 +8216,65 @@ bool EnsureOrganSysFunctionSwitchInputs(const std::wstring& uniqueOrganId)
     swprintf_s(organFilename, L"OrganID%06dConfig.OrganConfig_Hauptwerk_xml", organIdNum);
     std::wstring configPath = userDataRoot + L"\\Config0-OrganSettings\\" + organFilename;
 
+    // Ready-made blocks from Config_patch replace both lists; without them only the 12
+    // built-in combination nodes of SysFunctionSwitchInputOutput are enforced.
+    ConfigPatchBlock blocks[] = {
+        { L"SysFunctionSwitchInputOutput", L"g" },
+        { L"SysFunctionCCInputOutput", L"d" },
+    };
+    bool usePatch = false;
+    std::wstring fingerprint;
+    for (auto& block : blocks)
+    {
+        if (!LoadConfigPatchBlock(block, bridgeInputHwId))
+            continue;
+        usePatch = true;
+        fingerprint += block.objectType;
+        for (const auto& [a, node] : block.nodes)
+            fingerprint += node;
+    }
+
+    if (!usePatch)
+    {
+        // a = 541..550: <o><a>{a}</a><c>13</c><g>{bridgeInputHwId}</g><h>16</h><k>{k}</k><f>Y</f></o>  (k = 2..11)
+        // a = 581:      <o><a>581</a><c>29</c><g>{bridgeInputHwId}</g><h>16</h><m>72</m><f>Y</f></o>
+        // a = 613:      <o><a>613</a><c>10</c><g>{bridgeInputHwId}</g><h>16</h><m>72</m><v>7</v></o>
+        std::map<int, std::wstring>& targetNodes = blocks[0].nodes;
+        for (int a = 541; a <= 550; ++a)
+        {
+            int k = a - 541 + 2;
+            targetNodes[a] = L"<o><a>" + std::to_wstring(a) + L"</a><c>13</c><g>" + bridgeInputHwId +
+                             L"</g><h>16</h><k>" + std::to_wstring(k) + L"</k><f>Y</f></o>";
+        }
+        targetNodes[581] = L"<o><a>581</a><c>29</c><g>" + bridgeInputHwId + L"</g><h>16</h><m>72</m><f>Y</f></o>";
+        targetNodes[613] = L"<o><a>613</a><c>10</c><g>" + bridgeInputHwId + L"</g><h>16</h><m>72</m><v>7</v></o>";
+    }
+
+    // The <OrganConfigPatch> record lets an unchanged, already patched file be skipped without
+    // reading it; any Hauptwerk save or regeneration changes the write time and forces a check.
+    const std::wstring organKey = std::to_wstring(organIdNum);
+    const std::wstring patchHash = usePatch ? HashConfigPatch(fingerprint) : std::wstring();
+    std::wstring record;
+    if (usePatch)
+    {
+        if (!s_organConfigPatchCacheValid)
+        {
+            std::wstring opts, sec;
+            if (TryGetSection(settingsXml, L"Options", opts) && TryGetSection(opts, L"OrganConfigPatch", sec))
+                s_cachedOrganConfigPatch = NormalizeOrganConfigPatchSection(sec);
+            s_organConfigPatchCacheValid = true;
+        }
+        record = FindOrganConfigPatchRecord(organKey);
+        unsigned long long writeTime = GetFileLastWriteTime64(configPath);
+        if (!record.empty() && writeTime != 0
+            && ReadPresetMetaAttr(record, L" patch=\"") == patchHash
+            && ReadPresetMetaAttr(record, L" configWrite=\"") == std::to_wstring(writeTime))
+        {
+            printf("[ConfigPatch] %S unchanged since the last patch (%S); skipped.\n", organFilename, patchHash.c_str());
+            return true;
+        }
+    }
+
     std::wstring configXml = ReadFileAsWideString(configPath);
     if (configXml.empty())
     {
@@ -7458,122 +8282,64 @@ bool EnsureOrganSysFunctionSwitchInputs(const std::wstring& uniqueOrganId)
         return false;
     }
 
-    const std::wstring kOpenTag = L"<ObjectList ObjectType=\"SysFunctionSwitchInputOutput\">";
-    size_t listStart = configXml.find(kOpenTag);
-    if (listStart == std::wstring::npos)
+    size_t changed = 0;
+    bool anyList = false;
+    for (const auto& block : blocks)
     {
-        printf("[EnsureSysFunction] SysFunctionSwitchInputOutput section not found.\n");
-        return false;
-    }
-
-    size_t contentStart = listStart + kOpenTag.size();
-    size_t listEnd = configXml.find(L"</ObjectList>", contentStart);
-    if (listEnd == std::wstring::npos)
-        return false;
-
-    std::wstring sectionContent = configXml.substr(contentStart, listEnd - contentStart);
-
-    // Target definitions for the 12 nodes:
-    // a = 541..550: <o><a>{a}</a><c>13</c><g>{bridgeInputHwId}</g><h>16</h><k>{k}</k><f>Y</f></o>  (k = 2..11)
-    // a = 581:      <o><a>581</a><c>29</c><g>{bridgeInputHwId}</g><h>16</h><m>72</m><f>Y</f></o>
-    // a = 613:      <o><a>613</a><c>10</c><g>{bridgeInputHwId}</g><h>16</h><m>72</m><v>7</v></o>
-    std::map<int, std::wstring> targetNodes;
-    for (int a = 541; a <= 550; ++a)
-    {
-        int k = a - 541 + 2;
-        targetNodes[a] = L"<o><a>" + std::to_wstring(a) + L"</a><c>13</c><g>" + bridgeInputHwId +
-                         L"</g><h>16</h><k>" + std::to_wstring(k) + L"</k><f>Y</f></o>";
-    }
-    targetNodes[581] = L"<o><a>581</a><c>29</c><g>" + bridgeInputHwId + L"</g><h>16</h><m>72</m><f>Y</f></o>";
-    targetNodes[613] = L"<o><a>613</a><c>10</c><g>" + bridgeInputHwId + L"</g><h>16</h><m>72</m><v>7</v></o>";
-
-    std::set<int> matchedAValues;
-    std::wstring newSectionContent;
-    newSectionContent.reserve(sectionContent.size() + 1024);
-
-    size_t pos = 0;
-    bool modified = false;
-
-    while (pos < sectionContent.size())
-    {
-        size_t oStart = sectionContent.find(L"<o>", pos);
-        if (oStart == std::wstring::npos)
+        if (block.nodes.empty())
+            continue;
+        size_t before = changed;
+        if (MergeObjectListNodes(configXml, block.objectType, block.nodes, changed))
         {
-            newSectionContent.append(sectionContent, pos, sectionContent.size() - pos);
-            break;
-        }
-
-        newSectionContent.append(sectionContent, pos, oStart - pos);
-
-        size_t oEnd = sectionContent.find(L"</o>", oStart);
-        if (oEnd == std::wstring::npos)
-        {
-            newSectionContent.append(sectionContent, oStart, sectionContent.size() - oStart);
-            break;
-        }
-
-        std::wstring nodeBody = sectionContent.substr(oStart + 3, oEnd - (oStart + 3));
-        pos = oEnd + 4;
-
-        UINT aVal = 0;
-        if (TryGetTagValue(nodeBody, L"<a>", L"</a>", aVal) && targetNodes.find(static_cast<int>(aVal)) != targetNodes.end())
-        {
-            int targetA = static_cast<int>(aVal);
-            matchedAValues.insert(targetA);
-            const std::wstring& replacement = targetNodes[targetA];
-            std::wstring existingCompleteNode = sectionContent.substr(oStart, oEnd + 4 - oStart);
-            if (existingCompleteNode != replacement)
-            {
-                modified = true;
-            }
-            newSectionContent += replacement;
+            anyList = true;
+            printf("[EnsureSysFunction] %S: %zu node(s) to update.\n", block.objectType.c_str(), changed - before);
         }
         else
-        {
-            newSectionContent += sectionContent.substr(oStart, oEnd + 4 - oStart);
-        }
+            printf("[EnsureSysFunction] %S section not found in %S.\n", block.objectType.c_str(), organFilename);
     }
+    if (!anyList)
+        return false;
 
-    // Append any of the 12 nodes that were not present in the section
-    for (const auto& [targetA, nodeXml] : targetNodes)
+    if (changed > 0)
     {
-        if (matchedAValues.find(targetA) == matchedAValues.end())
+        if (usePatch)
         {
-            if (!newSectionContent.empty() && newSectionContent.back() != L'\n')
-                newSectionContent += L"\r\n";
-            newSectionContent += nodeXml;
-            modified = true;
+            // Keep the organ's original settings file once, before it is first patched.
+            std::wstring backupDir = GetSettingsDirPath() + L"\\Config_patch\\Backup";
+            SHCreateDirectoryExW(nullptr, backupDir.c_str(), nullptr);
+            std::wstring backupPath = backupDir + L"\\" + organFilename;
+            if (CopyFileW(configPath.c_str(), backupPath.c_str(), TRUE))
+                printf("[ConfigPatch] Original settings file saved to %S\n", backupPath.c_str());
         }
+        if (!WriteWideStringAsUtf8File(configPath, configXml))
+        {
+            printf("[EnsureSysFunction] Could not write %S\n", configPath.c_str());
+            return false;
+        }
+        printf("[EnsureSysFunction] Updated %zu node(s) in %S (bridgeInputHwId=%S, source=%S).\n",
+            changed, configPath.c_str(), bridgeInputHwId.c_str(), usePatch ? L"Config_patch" : L"built-in");
     }
-
-    if (!modified)
+    else
     {
-        printf("[EnsureSysFunction] All 12 sys-function combination nodes already matched in %S.\n", configPath.c_str());
-        return true;
+        printf("[EnsureSysFunction] All sys-function nodes already matched in %S.\n", configPath.c_str());
     }
 
-    configXml = configXml.substr(0, contentStart) + newSectionContent + configXml.substr(listEnd);
-
-    int utf8Size = WideCharToMultiByte(CP_UTF8, 0, configXml.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    if (utf8Size <= 0)
-        return false;
-
-    std::string utf8(utf8Size - 1, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, configXml.c_str(), -1, utf8.data(), utf8Size, nullptr, nullptr);
-
-    HANDLE fh = CreateFileW(configPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (fh == INVALID_HANDLE_VALUE)
-        return false;
-
-    DWORD written = 0;
-    BOOL okWrite = WriteFile(fh, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
-    CloseHandle(fh);
-
-    if (!okWrite || written != utf8.size())
-        return false;
-
-    printf("[EnsureSysFunction] Successfully updated %zu sys-function combination node(s) in %S (bridgeInputHwId=%S).\n",
-        targetNodes.size(), configPath.c_str(), bridgeInputHwId.c_str());
+    if (usePatch)
+    {
+        std::wstring date = ReadPresetMetaAttr(record, L" date=\"");
+        if (changed > 0 || date.empty())
+        {
+            SYSTEMTIME st;
+            GetLocalTime(&st);
+            wchar_t buf[32];
+            swprintf_s(buf, L"%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+            date = buf;
+        }
+        std::wstring newRecord = L"<Organ id=\"" + organKey + L"\" patch=\"" + patchHash
+            + L"\" configWrite=\"" + std::to_wstring(GetFileLastWriteTime64(configPath))
+            + L"\" date=\"" + date + L"\"/>";
+        if (UpsertOrganConfigPatchRecord(organKey, newRecord))
+            RefreshSettingsFile();
+    }
     return true;
 }

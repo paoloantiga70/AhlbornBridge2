@@ -32,13 +32,17 @@ struct AhlbornSwitchInfo
     bool momentary = false;
 };
 
-// A single saved Hauptwerk cache preset (a renamed cache file plus metadata).
+// A Hauptwerk cache preset: cache file + organ settings file (+ Bidule profile).
 struct HauptwerkCachePreset
 {
     int number = 0;            // preset number (1..N)
     std::wstring name;         // descriptive name
     std::wstring date;         // creation timestamp "YYYY-MM-DD HH:MM"
     std::wstring filePath;     // full path to the preset cache file on disk
+    bool isCurrent = false;    // preset in use: it owns the active (unsuffixed) Hauptwerk files
+    bool hasCache = false;
+    bool hasConfig = false;    // OrganIDnnnnnnConfig.OrganConfig_Hauptwerk_xml
+    bool hasBiduleProfile = false;
 };
 
 // ---------- Dynamic multi-device assignment (new API) ----------
@@ -120,27 +124,41 @@ bool LoadActiveSensingEnabled(bool& enabled);
 bool SaveActiveSensingOutputName(const std::wstring& name);
 bool LoadActiveSensingOutputName(std::wstring& name);
 void RefreshSettingsFile();
+// uniqueOrganId of the last organ loaded in Hauptwerk (Options/LastLoadedOrgan).
+std::wstring GetLastLoadedOrgan();
+void SaveLastLoadedOrgan(const std::wstring& uniqueOrganId);
 
 // ---------- Hauptwerk cache presets ----------
-// Cache files are several GB, so these operations only rename/move files, never copy.
-// All operations require the organ to be unloaded (Hauptwerk must not hold the cache file).
-int FindNextFreeCachePresetNumber(const std::wstring& uniqueOrganId);
-std::vector<HauptwerkCachePreset> EnumerateCachePresets(const std::wstring& uniqueOrganId, bool& activeCacheExists);
-bool SaveActiveCacheAsPreset(const std::wstring& uniqueOrganId, const std::wstring& descriptiveName,
-                             int& outPresetNumber, std::wstring& errorMessage);
-bool RestoreCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage);
-// Overload that also reports whether the restored preset had a matching Bidule
-// profile snapshot. When false, the caller should warn the user that the audio/
-// routing profile was left unchanged.
-bool RestoreCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage,
-                        bool& outBiduleProfileRestored);
-// Reverses SaveActiveCacheAsPreset: renames a preserved preset back to the active
-// cache. Used to roll back when the user cancels the Hauptwerk rank-options dialog.
-bool RollbackPreservedCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage);
+// A preset = cache file + organ settings file (+ its PrimaryBackup) + Bidule profile
+// "<organ name> (PresetNN).bidule". The preset in use (CurrentPresetUsed) owns the
+// active Hauptwerk files; the others are parked as ".PresetNN". Files are only
+// moved (caches are several GB) and the organ must not be loaded.
+std::wstring GetHauptwerkLogFilePath();
+// CurrentPresetUsed of the organ (assigned on first use).
+int GetCurrentCachePresetNumber(const std::wstring& uniqueOrganId);
+// Bidule profile file name of the preset in use: "<organ name> (PresetNN).bidule".
+std::wstring BuildCurrentPresetBiduleProfileFileName(const std::wstring& uniqueOrganId);
+// Label of the preset in use for display: "Preset NN" or "Preset NN - <name>".
+std::wstring GetCurrentCachePresetLabel(const std::wstring& uniqueOrganId);
+// All presets of the organ, including the one in use.
+std::vector<HauptwerkCachePreset> EnumerateCachePresets(const std::wstring& uniqueOrganId);
+// Called while the rank options dialog is open: parks the active files as the
+// preset in use so Hauptwerk writes new ones on OK. outParkedNumber = 0 when
+// there was nothing to park.
+bool ParkActivePresetForRebuild(const std::wstring& uniqueOrganId, int& outParkedNumber, std::wstring& errorMessage);
+// The dialog was accepted: the files Hauptwerk writes become a new preset in use.
+bool CommitRebuiltPreset(const std::wstring& uniqueOrganId, int parkedNumber, int& outNewNumber);
+// Moves the parked files back. With committedNumber > 0 it also undoes the commit,
+// but only while Hauptwerk has not written any new active file.
+bool RollbackParkedPreset(const std::wstring& uniqueOrganId, int parkedNumber, int committedNumber,
+                          std::wstring& errorMessage);
+// Parks the preset in use and activates presetNumber (files + Bidule association).
+// warningMessage is set for presets of the old cache-only format.
+bool SwitchToCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage,
+                         std::wstring& warningMessage);
+// Deletes all files of a parked preset (the preset in use cannot be deleted).
 bool DeleteCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage);
 bool RenameCachePreset(const std::wstring& uniqueOrganId, int presetNumber, const std::wstring& newName);
-// Returns the remembered descriptive name of the active cache (empty if none).
-std::wstring GetActiveCacheName(const std::wstring& uniqueOrganId);
 // Returns the (configurable) title of the Hauptwerk "Rank Audio/Memory Options
 // and Routing" dialog. Default is the English title; override via
 // Options/RankOptionsDialogTitle in Settings.xml for localized Hauptwerk.
@@ -283,6 +301,9 @@ bool SaveHideHauptwerkOnConsolePowerOn(bool enabled);
 // Hauptwerk Virtual (A) output device configured (<i2>1</i2><j2>{hwId}</j2><a3>1</a3>).
 bool EnsureOrganSwitchOutputDevices(const std::wstring& uniqueOrganId);
 
-// Ensures the 12 combination system function switch input nodes (<a> 541..550, 581, 613)
-// are present and configured with "AhlbornBridge Virtual Port (B)" in <g>.
+// Writes the MIDI assignments of the SysFunctionSwitchInputOutput and SysFunctionCCInputOutput
+// lists into the organ's OrganConfig before it is loaded, from the ready-made blocks in
+// %APPDATA%\AhlbornBridge2\Config_patch (or the exe folder), with every assignment pointed at
+// "AhlbornBridge Virtual Port (B)". Without those files only the 12 combination nodes
+// (<a> 541..550, 581, 613) are enforced. Patched organs are recorded in <Options><OrganConfigPatch>.
 bool EnsureOrganSysFunctionSwitchInputs(const std::wstring& uniqueOrganId);

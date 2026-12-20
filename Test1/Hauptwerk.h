@@ -10,6 +10,15 @@ bool SendBiduleOscFileSaveAs(const std::wstring& profilePath, unsigned short por
 bool SendBiduleOscPlay(bool play, unsigned short port = 3210);
 bool SendBiduleOscStringCommand(const std::wstring& address, const std::wstring& value, unsigned short port = 3210);
 bool SendBiduleOscFloatCommand(const std::wstring& address, float value, unsigned short port = 3210);
+
+// GAIN_xxx plugin value memory. The GAIN plugins drop host-set (OSC) gain values
+// when Bidule saves the profile, so the bridge remembers the gains per profile in
+// BiduleProfiles\GainMemory.ini and re-applies them after the profile is opened.
+void BiduleGainMemoryArmRestore(const std::wstring& profilePath); // empty path = nothing to restore
+void BiduleGainMemorySave(const std::wstring& profilePath);
+void BiduleGainMemoryNoteSent(const std::string& oscAddress, float value);
+// Returns the value to report to the Stream Deck (stored value while restoring).
+float BiduleGainMemoryOnEcho(const std::string& target, float value);
 void CloseBiduleProcess();
 std::wstring DetectBiduleExePath();
 bool IsBiduleWindowVisible();

@@ -324,6 +324,13 @@ if (FAILED(hr))
 	else
 		printf("Ctrl+Shift+F12 hotkey registered for console clear.\n");
 
+	// Ctrl+Shift+F11 toggles the Active Sensing sender.
+	const int kHotkeyIdToggleActiveSensing = 2;
+	if (!RegisterHotKey(hWnd, kHotkeyIdToggleActiveSensing, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F11))
+		printf("RegisterHotKey Ctrl+Shift+F11 FAILED (error %lu)\n", GetLastError());
+	else
+		printf("Ctrl+Shift+F11 hotkey registered for Active Sensing toggle.\n");
+
     MSG msg;
     while (GetMessage(&msg, nullptr, 0, 0))
     {
