@@ -532,6 +532,10 @@ static std::string BuildPresetsJson(int installedIndex)
     {
         if (p.number <= 0)
             continue;
+        // A preset in use without organ settings nor cache (never loaded, or its files
+        // were deleted) is not a real preset yet: Hauptwerk creates it at the next load.
+        if (p.isCurrent && !p.hasCache && !p.hasConfig)
+            continue;
         if (!first) json += ",";
         first = false;
         json += "{\"number\":" + std::to_string(p.number) + ",\"name\":\"" + WideToUtf8Json(p.name) + "\"}";
@@ -673,11 +677,17 @@ static void HandlePipeMessage(const std::string& msg)
     }
     else if (msg.find("\"getState\"") != std::string::npos)
     {
-        printf("[PipeServer] Client requested state\n");
+        // "poll":true = periodic refresh from the +XL status strip: state only.
+        const bool poll = msg.find("\"poll\":true") != std::string::npos;
+        const bool loading = g_isLoadingOrgan.load() || g_presetLoadBusy.load();
+        if (!poll)
+            printf("[PipeServer] Client requested state\n");
         int loadedIdx = g_currentLoadedInstalledOrganIndex.load();
         PipeSend(BuildStateJson(loadedIdx));
-        // Also push current switch states so the plugin can mirror them immediately
-        if (loadedIdx > 0)
+        // Also push current switch states so the plugin can mirror them immediately.
+        // Never while an organ is loading: it forces loadedIndex (OrganLoaded profile)
+        // and restores the switches of an organ that is not loaded yet.
+        if (loadedIdx > 0 && !poll && !loading)
             NotifyStreamDeckSwitchesForOrgan(loadedIdx);
     }
     else if (msg.find("\"load\"") != std::string::npos)

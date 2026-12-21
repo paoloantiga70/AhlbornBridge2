@@ -159,6 +159,62 @@ bool SwitchToCachePreset(const std::wstring& uniqueOrganId, int presetNumber, st
 // Deletes all files of a parked preset (the preset in use cannot be deleted).
 bool DeleteCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage);
 bool RenameCachePreset(const std::wstring& uniqueOrganId, int presetNumber, const std::wstring& newName);
+
+// ---------- Rank audio settings (<ObjectList ObjectType="AudioOutputRankMapping">) ----------
+// One <o> node of the organ config that carries the rank audio options. Nodes that
+// only hold routing (<rank> + <dest>) are skipped.
+struct RankAudioSettings
+{
+    int rank = 0;
+    int group = 0;           // <ugrp>  audio output group
+    int channelFormat = 0;   // <uchfm> mono/stereo mode
+    int truncation = 0;      // <utrnc> truncated samples (1 = normal, full release samples)
+};
+
+struct OrganAudioConfigSummary
+{
+    bool found = false;                    // config file read and section present
+    std::wstring configPath;
+    std::vector<RankAudioSettings> ranks;
+    std::map<int, int> truncationCounts;   // utrnc -> number of ranks
+    std::map<int, int> groupCounts;        // ugrp  -> number of ranks
+    std::map<int, int> channelFormatCounts;// uchfm -> number of ranks
+
+    // At least one rank uses truncated (simulated dry / semi-dry) samples.
+    bool IsTruncated() const;
+    // utrnc used by most ranks (0 when no rank has audio settings).
+    int DominantTruncation() const;
+};
+
+// Parses the AudioOutputRankMapping section of an OrganConfig_Hauptwerk_xml file.
+std::vector<RankAudioSettings> ReadRankAudioSettings(const std::wstring& configPath);
+// Analyzes the organ config of a preset: presetNumber 0 (or the preset in use) reads
+// the active config, any other number reads the parked ".PresetNN" config.
+OrganAudioConfigSummary AnalyzeOrganAudioConfig(const std::wstring& uniqueOrganId, int presetNumber = 0);
+// Hauptwerk "Truncated samples" option text for a <utrnc> value (1..17).
+std::wstring TruncationModeLabel(int truncation);
+// One-line description, e.g. "31 ranks; truncation: 2 - Simulated dry, ... x31; groups: 1 x31; uchfm: 2 x31".
+std::wstring FormatOrganAudioConfigSummary(const OrganAudioConfigSummary& summary);
+
+// Hauptwerk audio groups and outputs (general settings Config.Config_Hauptwerk_xml):
+// AudioOutputSystem <id> = rank <ugrp>, named <nam>; the AudioOutputUnit entry with
+// <grp> = group lists in <axNout> the <id>s of the physical outputs it plays through.
+struct AudioPhysicalOutput
+{
+    int id = 0;
+    std::wstring name;       // e.g. "10). FRONT"
+    int firstChannel = 0;    // <ch1dvch>: 1 = channels 1-2, 3 = channels 3-4, ...
+};
+
+struct AudioGroupOutputs
+{
+    int group = 0;
+    std::wstring name;       // e.g. "Close"
+    std::vector<AudioPhysicalOutput> outputs;
+};
+
+// Group id -> group name and physical outputs. Empty when the file cannot be read.
+std::map<int, AudioGroupOutputs> ReadAudioGroupOutputs();
 // Returns the (configurable) title of the Hauptwerk "Rank Audio/Memory Options
 // and Routing" dialog. Default is the English title; override via
 // Options/RankOptionsDialogTitle in Settings.xml for localized Hauptwerk.

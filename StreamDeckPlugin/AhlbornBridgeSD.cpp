@@ -368,6 +368,13 @@ static ULONGLONG g_presetsRequestTick = 0;
 static std::atomic<unsigned> g_presetSelGen{ 0 };
 constexpr ULONGLONG kPresetSelTimeoutMs = 10000;
 constexpr ULONGLONG kPresetNoteMs = 8000;
+// Drum animation of the preset strip (dials 3-5): the shown position slides
+// from g_presetAnimFrom to the browsed position in kPresetAnimMs.
+static double g_presetAnimFrom = -1.0;   // < 0 = no animation
+static ULONGLONG g_presetAnimStart = 0;
+static std::atomic<unsigned> g_presetAnimGen{ 0 };
+constexpr ULONGLONG kPresetAnimMs = 450;
+constexpr DWORD kPresetAnimFrameMs = 33;
 
 // Remember switch ON/OFF state mirrored from bridge authoritative messages.
 static std::mutex g_switchStateMutex;
@@ -412,11 +419,12 @@ struct KeyHoldInfo
     int organIndex = 0;
     bool longTriggered = false;
     ULONGLONG holdMs = 1000;
+    bool holdAction = true;   // false: the key has no hold action (and no hold visual)
 };
 static std::mutex g_keyDownMutex;
 static std::map<std::string, KeyHoldInfo> g_keyDownTickByContext;
 
-// Hold time required on an organ key to load/unload the organ.
+// Hold time required on an organ key to unload the organ (organs load from the dial only).
 constexpr ULONGLONG kOrganHoldMs = 1000;
 // Shorter hold time on the key of the organ being loaded to cancel the load.
 constexpr ULONGLONG kCancelLoadHoldMs = 600;
@@ -445,7 +453,7 @@ static int GetOrganHoldProgress(int organIndex)
     int best = -1;
     for (const auto& [ctx, hold] : g_keyDownTickByContext)
     {
-        if (hold.organIndex != organIndex || hold.longTriggered)
+        if (hold.organIndex != organIndex || hold.longTriggered || !hold.holdAction)
             continue;
         ULONGLONG held = GetTickCount64() - hold.downTick;
         const ULONGLONG holdMs = hold.holdMs > 0 ? hold.holdMs : kOrganHoldMs;
@@ -1908,27 +1916,46 @@ static std::string CurrentSubName()
     return DspSubName(g_dspSub[main - 1].load());
 }
 
-static std::string BuildHwOrganModeSvg(const std::string& organName, int mode)
+static size_t Utf8Length(const std::string& s);
+static std::string FitTextXml(const std::string& s, size_t maxChars);
+
+// With presetNumber > 0 the badge shows the organ name on one line and the
+// preset in use below it; otherwise the name wraps on up to two lines.
+static std::string BuildHwOrganModeSvg(const std::string& organName, int mode,
+                                       int presetNumber = 0, const std::string& presetName = std::string())
 {
     std::string s = HwSvgOpen();
     s += "<rect x='4' y='4' width='192' height='40' rx='4' fill='#3a3c40'/>";
-    // Organ name, wrapped on up to two lines.
     std::string name = organName.empty() ? std::string("---") : organName;
-    std::string l1 = name, l2;
-    if (name.size() > 24)
+    if (presetNumber > 0)
     {
-        size_t cut = name.rfind(' ', 24);
-        if (cut == std::string::npos || cut == 0) cut = 24;
-        l1 = name.substr(0, cut);
-        l2 = name.substr(cut + (name[cut] == ' ' ? 1 : 0));
-        if (l2.size() > 25) l2 = l2.substr(0, 24) + "...";
+        char num[16];
+        snprintf(num, sizeof(num), "%02d", presetNumber);
+        s += "<text x='100' y='20' font-family='Arial' font-size='12' fill='#ffffff' text-anchor='middle'>" + FitTextXml(name, 28) + "</text>";
+        std::string line = "<text x='100' y='37' font-family='Arial' font-size='11' fill='#c9ced6' text-anchor='middle'>"
+                           "<tspan fill='#21b07a' font-weight='bold'>PRESET " + std::string(num) + "</tspan>";
+        if (!presetName.empty())
+            line += " &#183; " + FitTextXml(presetName, 20);
+        s += line + "</text>";
     }
-    if (l2.empty())
-        s += "<text x='100' y='29' font-family='Arial' font-size='13' fill='#ffffff' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
     else
     {
-        s += "<text x='100' y='21' font-family='Arial' font-size='12' fill='#ffffff' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
-        s += "<text x='100' y='37' font-family='Arial' font-size='12' fill='#ffffff' text-anchor='middle'>" + XmlEscape(l2) + "</text>";
+        std::string l1 = name, l2;
+        if (name.size() > 24)
+        {
+            size_t cut = name.rfind(' ', 24);
+            if (cut == std::string::npos || cut == 0) cut = 24;
+            l1 = name.substr(0, cut);
+            l2 = name.substr(cut + (name[cut] == ' ' ? 1 : 0));
+            if (l2.size() > 25) l2 = l2.substr(0, 24) + "...";
+        }
+        if (l2.empty())
+            s += "<text x='100' y='29' font-family='Arial' font-size='13' fill='#ffffff' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
+        else
+        {
+            s += "<text x='100' y='21' font-family='Arial' font-size='12' fill='#ffffff' text-anchor='middle'>" + XmlEscape(l1) + "</text>";
+            s += "<text x='100' y='37' font-family='Arial' font-size='12' fill='#ffffff' text-anchor='middle'>" + XmlEscape(l2) + "</text>";
+        }
     }
     (void)mode;
     std::string modeText = g_hwMain.load() == MAIN_HAUPTWERK ? CurrentSubName()
@@ -2030,7 +2057,20 @@ static std::string BuildHwDisplaySvg(int displayIndex)
             loaded = g_loadedOrganIndex;
         }
         std::string name = loaded > 0 ? ResolveButtonTitle(loaded, "") : std::string();
-        return BuildHwOrganModeSvg(name, mode);
+        int presetNumber = 0;
+        std::string presetName;
+        if (loaded > 0)
+        {
+            std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+            if (g_presetsOrganIndex == loaded && g_presetsCurrent > 0)
+            {
+                presetNumber = g_presetsCurrent;
+                for (const auto& p : g_presets)
+                    if (p.number == g_presetsCurrent)
+                        presetName = p.name;
+            }
+        }
+        return BuildHwOrganModeSvg(name, mode, presetNumber, presetName);
     }
     {
         int main = g_hwMain.load();
@@ -2090,7 +2130,7 @@ static std::map<std::string, std::string> g_hwLastSvgByContext;
 // encoder displays form one 1200x100 panel; each segment shows its slice.
 static std::map<std::string, int> g_statusDisplayByContext;
 
-static void UpdateAllHwDisplays();
+static int UpdateAllHwDisplays();
 static void UpdateOrganButtons(int organIndex);
 
 // ─── Organ/preset panel (AhlbornBridge XL dials) ────────────────────────
@@ -2114,6 +2154,60 @@ static int CurrentPresetPosLocked()
         if (g_presets[i].number == g_presetsCurrent)
             return i;
     return 0;
+}
+
+// Position shown at 'now' while sliding towards 'target' (ease-in-out).
+static double PresetShownPos(double from, ULONGLONG start, int target, ULONGLONG now)
+{
+    if (from < 0 || now - start >= kPresetAnimMs)
+        return target;
+    double t = static_cast<double>(now - start) / kPresetAnimMs;
+    double e = t * t * (3.0 - 2.0 * t);
+    return from + (target - from) * e;
+}
+
+// Starts sliding from the position shown now (old target) to a new one.
+// Returns true when frames must be rendered (see RunPresetAnimFrames).
+static bool StartPresetAnimLocked(int oldTarget, int newTarget)
+{
+    if (oldTarget == newTarget)
+        return false;
+    ULONGLONG now = GetTickCount64();
+    g_presetAnimFrom = PresetShownPos(g_presetAnimFrom, g_presetAnimStart, oldTarget, now);
+    g_presetAnimStart = now;
+    return true;
+}
+
+static void RunPresetAnimFrames()
+{
+    unsigned gen = ++g_presetAnimGen;
+    std::thread([gen]() {
+        ULONGLONG start;
+        double from;
+        {
+            std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+            start = g_presetAnimStart;
+            from = g_presetAnimFrom;
+        }
+        int frames = 0, updates = 0;
+        for (;;)
+        {
+            Sleep(kPresetAnimFrameMs);
+            if (g_presetAnimGen.load() != gen)
+            {
+                Log("[SD] preset anim from %.2f: superseded after %d frame(s), %d display update(s)", from, frames, updates);
+                return;
+            }
+            updates += UpdateAllHwDisplays();
+            ++frames;
+            if (GetTickCount64() - start >= kPresetAnimMs)
+                break;
+        }
+        Log("[SD] preset anim from %.2f: %d frame(s), %d display update(s)", from, frames, updates);
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        if (g_presetAnimGen.load() == gen)
+            g_presetAnimFrom = -1.0;
+    }).detach();
 }
 
 static std::string GetOrganNameByIndex(int organIndex)
@@ -2331,6 +2425,7 @@ static void SelectPanelOrgan(int organIndex)
         prev = PanelOrganIndexLocked();
         g_panelOrganIndex = organIndex;
         g_presetSelPos = -1;
+        g_presetAnimFrom = -1.0;
         g_presetPanelNote.clear();
         g_presetPanelNoteError = false;
     }
@@ -2376,6 +2471,7 @@ static void ParsePresetList(const std::string& msg)
         g_presetsCurrent = current;
         g_presets = std::move(list);
         g_presetSelPos = -1;
+        g_presetAnimFrom = -1.0;
         if (keepNumber > 0 && keepNumber != current)
         {
             for (int i = 0; i < static_cast<int>(g_presets.size()); ++i)
@@ -2393,17 +2489,23 @@ static void StartPresetSelectionTimeout(unsigned gen)
         Sleep(static_cast<DWORD>(kPresetSelTimeoutMs));
         if (g_presetSelGen.load() != gen)
             return;
+        bool animate = false;
         {
             std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+            if (g_presetSelPos >= 0)
+                animate = StartPresetAnimLocked(g_presetSelPos, CurrentPresetPosLocked());
             g_presetSelPos = -1;
         }
         UpdateAllHwDisplays();
+        if (animate)
+            RunPresetAnimFrames();
     }).detach();
 }
 
 // Browses the presets by delta positions (no wrap-around at the ends).
 static void MovePresetSelection(int delta)
 {
+    bool animate = false;
     {
         std::lock_guard<std::mutex> pl(g_presetPanelMutex);
         int organ = PanelOrganIndexLocked();
@@ -2413,22 +2515,30 @@ static void MovePresetSelection(int delta)
         int next = pos + delta;
         if (next < 0) next = 0;
         if (next >= static_cast<int>(g_presets.size())) next = static_cast<int>(g_presets.size()) - 1;
+        animate = StartPresetAnimLocked(pos, next);
         g_presetSelPos = next;
         if (g_presetPanelNoteError)
             g_presetPanelNote.clear();
     }
     StartPresetSelectionTimeout(++g_presetSelGen);
     UpdateAllHwDisplays();
+    if (animate)
+        RunPresetAnimFrames();
 }
 
 static void ResetPresetSelection()
 {
+    bool animate = false;
     {
         std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        if (g_presetSelPos >= 0 && PanelOrganIndexLocked() == g_presetsOrganIndex && !g_presets.empty())
+            animate = StartPresetAnimLocked(g_presetSelPos, CurrentPresetPosLocked());
         g_presetSelPos = -1;
     }
     ++g_presetSelGen;
     UpdateAllHwDisplays();
+    if (animate)
+        RunPresetAnimFrames();
 }
 
 // Loads the panel organ with the selected preset (the bridge activates the
@@ -2503,6 +2613,8 @@ static std::string BuildPresetPanelSvg(int segment)
     std::vector<PresetEntry> presets;
     std::string note;
     bool noteError = false;
+    double animFrom = -1.0;
+    ULONGLONG animStart = 0;
     {
         std::lock_guard<std::mutex> pl(g_presetPanelMutex);
         organ = PanelOrganIndexLocked();
@@ -2512,6 +2624,8 @@ static std::string BuildPresetPanelSvg(int segment)
             presets = g_presets;
             current = g_presetsCurrent;
             selPos = g_presetSelPos;
+            animFrom = g_presetAnimFrom;
+            animStart = g_presetAnimStart;
         }
         if (!g_presetPanelNote.empty() && GetTickCount64() - g_presetPanelNoteTick < kPresetNoteMs)
         {
@@ -2534,6 +2648,62 @@ static std::string BuildPresetPanelSvg(int segment)
 
     char buf[1024];
     std::string body = "<rect width='1200' height='100' fill='#0f1115'/>";
+
+    if (havePresets && n > 0)
+    {
+        // Previous, selected and next preset (dials 3-5) on a drum: entries slide
+        // through the fixed selection frame and shrink away from it.
+        double shown = PresetShownPos(animFrom, animStart, selPos, GetTickCount64());
+        if (shown < -0.5) shown = -0.5;
+        if (shown > n - 0.5) shown = n - 0.5;
+        snprintf(buf, sizeof(buf),
+            "<rect x='606' y='8' width='188' height='84' rx='10' fill='%s' stroke='%s' stroke-width='3'/>",
+            accentFill, accent);
+        body += buf;
+        int base = static_cast<int>(std::floor(shown));
+        for (int p = base - 2; p <= base + 3; ++p)
+        {
+            double d = p - shown;
+            double ad = d < 0 ? -d : d;
+            if (ad >= 2.0 || p < -1 || p > n)
+                continue;
+            int cx = static_cast<int>(700 + d * 200 + (d < 0 ? -0.5 : 0.5));
+            double scale = 1.0 - 0.2 * ad;
+            if (p < 0 || p >= n)
+            {
+                snprintf(buf, sizeof(buf),
+                    "<text x='%d' y='60' font-family='Arial' font-size='%d' font-weight='bold' fill='#3a3f46' text-anchor='middle'>&#8212;</text>",
+                    cx, static_cast<int>(24 * scale));
+                body += buf;
+                continue;
+            }
+            const bool centre = ad < 0.5;
+            const PresetEntry& e = presets[p];
+            char numText[16];
+            snprintf(numText, sizeof(numText), "%02d", e.number);
+            std::string name = e.name.empty() ? std::string("Preset ") + numText : e.name;
+            size_t len = Utf8Length(name);
+            int nameFs = static_cast<int>((len <= 19 ? 15 : 13) * scale + 0.5);
+            snprintf(buf, sizeof(buf),
+                "<text x='%d' y='48' font-family='Arial' font-size='%d' font-weight='bold' fill='%s' text-anchor='middle'>%s</text>"
+                "<text x='%d' y='76' font-family='Arial' font-size='%d' font-weight='bold' fill='%s' text-anchor='middle'>",
+                cx, static_cast<int>(30 * scale + 0.5), centre ? accent : grey, numText,
+                cx, nameFs, centre ? "#ffffff" : grey);
+            body += buf + FitTextXml(name, 23) + "</text>";
+            if (e.number == current)
+            {
+                if (centre)
+                    snprintf(buf, sizeof(buf),
+                        "<text x='784' y='24' font-family='Arial' font-size='10' font-weight='bold' fill='%s' text-anchor='end'>IN USE</text>",
+                        green);
+                else
+                    snprintf(buf, sizeof(buf), "<circle cx='%d' cy='22' r='5' fill='%s'/>", cx - 76, green);
+                body += buf;
+            }
+        }
+        // Mask entries sliding out of dials 3-5.
+        body += "<rect width='400' height='100' fill='#0f1115'/><rect x='1000' width='200' height='100' fill='#0f1115'/>";
+    }
 
     // Organ name (dials 1-2).
     size_t nameLen = Utf8Length(organName);
@@ -2560,52 +2730,6 @@ static std::string BuildPresetPanelSvg(int segment)
             "<text x='700' y='56' font-family='Arial' font-size='16' font-weight='bold' fill='#8a929c' text-anchor='middle'>%s</text>",
             !havePresets ? "Reading presets..." : "No presets: the organ loads with its current settings");
         body += buf;
-    }
-    else
-    {
-        // Previous, selected and next preset (dials 3-5).
-        for (int k = -1; k <= 1; ++k)
-        {
-            int p = selPos + k;
-            int x0 = 600 + k * 200;
-            if (k == 0)
-            {
-                snprintf(buf, sizeof(buf),
-                    "<rect x='%d' y='8' width='188' height='84' rx='10' fill='%s' stroke='%s' stroke-width='3'/>",
-                    x0 + 6, accentFill, accent);
-                body += buf;
-            }
-            if (p < 0 || p >= n)
-            {
-                snprintf(buf, sizeof(buf),
-                    "<text x='%d' y='60' font-family='Arial' font-size='24' font-weight='bold' fill='#3a3f46' text-anchor='middle'>&#8212;</text>",
-                    x0 + 100);
-                body += buf;
-                continue;
-            }
-            const PresetEntry& e = presets[p];
-            char numText[16];
-            snprintf(numText, sizeof(numText), "%02d", e.number);
-            std::string name = e.name.empty() ? std::string("Preset ") + numText : e.name;
-            size_t len = Utf8Length(name);
-            int nameFs = len <= 19 ? 15 : 13;
-            snprintf(buf, sizeof(buf),
-                "<text x='%d' y='48' font-family='Arial' font-size='30' font-weight='bold' fill='%s' text-anchor='middle'>%s</text>"
-                "<text x='%d' y='76' font-family='Arial' font-size='%d' font-weight='bold' fill='%s' text-anchor='middle'>",
-                x0 + 100, k == 0 ? accent : grey, numText,
-                x0 + 100, nameFs, k == 0 ? "#ffffff" : grey);
-            body += buf + FitTextXml(name, 23) + "</text>";
-            if (e.number == current)
-            {
-                if (k == 0)
-                    snprintf(buf, sizeof(buf),
-                        "<text x='%d' y='24' font-family='Arial' font-size='10' font-weight='bold' fill='%s' text-anchor='end'>IN USE</text>",
-                        x0 + 184, green);
-                else
-                    snprintf(buf, sizeof(buf), "<circle cx='%d' cy='22' r='5' fill='%s'/>", x0 + 24, green);
-                body += buf;
-            }
-        }
     }
 
     // Position counter (dial 6).
@@ -2788,8 +2912,10 @@ static std::string BuildStatusPanelSvg(int segment)
     return std::string(buf) + body + "</svg>";
 }
 
-static void UpdateAllHwDisplays()
+// Returns the number of displays actually updated.
+static int UpdateAllHwDisplays()
 {
+    int sent = 0;
     std::map<std::string, int> statusDisplays;
     {
         std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
@@ -2805,6 +2931,7 @@ static void UpdateAllHwDisplays()
             last = svg;
         }
         SdSetFeedback(ctx, svg);
+        ++sent;
     }
 
     std::map<std::string, int> displays;
@@ -2822,7 +2949,9 @@ static void UpdateAllHwDisplays()
             last = svg;
         }
         SdSetFeedback(ctx, svg);
+        ++sent;
     }
+    return sent;
 }
 
 static std::string ResolveSwitchTitle(int switchIndex, const std::string& cachedName)
@@ -3820,11 +3949,15 @@ static void HandlePipeMessage(const std::string& msg)
         }
         if (loaded > 0 && previousLoaded <= 0)
         {
-            std::lock_guard<std::mutex> pl(g_presetPanelMutex);
-            g_panelOrganIndex = 0;
-            g_presetSelPos = -1;
-            g_presetPanelNote.clear();
-            g_presetPanelNoteError = false;
+            {
+                std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+                g_panelOrganIndex = 0;
+                g_presetSelPos = -1;
+                g_presetPanelNote.clear();
+                g_presetPanelNoteError = false;
+            }
+            // Preset in use for the organ badge on display 6.
+            RequestPresets(loaded);
         }
         if (loaded <= 0 && hauptwerkRunning)
             EnsurePanelPresets(previousLoaded > 0);
@@ -3944,7 +4077,7 @@ static void PipeReaderThread()
                     if (hasStatus && now - s_lastStatusPoll >= 5000)
                     {
                         s_lastStatusPoll = now;
-                        PipeSend("{\"type\":\"getState\"}");
+                        PipeSend("{\"type\":\"getState\",\"poll\":true}");
                     }
                     if (hasStatus && g_consoleBooting.load())
                         UpdateAllHwDisplays();
@@ -5236,6 +5369,18 @@ static void HandleSdEvent(const std::string& json)
             ULONGLONG downTick = GetTickCount64();
             const bool cancelMode = (organIndex != loaded) && IsOrganLoading(organIndex);
             const ULONGLONG holdMs = cancelMode ? kCancelLoadHoldMs : kOrganHoldMs;
+            if (!cancelMode && organIndex != loaded)
+            {
+                // Organs are loaded from the dial only: the key of an organ that is
+                // not loaded just selects it (on release) and has no hold action.
+                {
+                    std::lock_guard<std::mutex> kl(g_keyDownMutex);
+                    g_keyDownTickByContext[context] = { downTick, organIndex, false, holdMs, false };
+                }
+                Log("[SD] keyDown: organ button %d not loaded -> no hold action (load from the dial)", organIndex);
+            }
+            else
+            {
             {
                 std::lock_guard<std::mutex> kl(g_keyDownMutex);
                 g_keyDownTickByContext[context] = { downTick, organIndex, false, holdMs };
@@ -5315,12 +5460,11 @@ static void HandleSdEvent(const std::string& json)
                 }
                 else
                 {
-                    Log("[SD] hold threshold reached (%llu ms) on unloaded organ %d -> load organ", (unsigned long long)holdMs, organIndex);
-                    StartOrganRequest(organIndex);
-                    PipeSend("{\"type\":\"load\",\"index\":" + std::to_string(organIndex) + "}");
+                    Log("[SD] hold threshold reached on organ %d, which is no longer loaded -> no action (load from the dial)", organIndex);
                 }
                 UpdateOrganButtons(organIndex);
             }).detach();
+            }
             }
         }
         else
@@ -5436,7 +5580,7 @@ static void HandleSdEvent(const std::string& json)
                 hwRunning = g_hauptwerkRunning;
             }
             // No organ loaded: a short press picks this organ for the dial panel
-            // (presets browsing); the dial press or a key hold loads it.
+            // (presets browsing); pressing the dial loads it.
             if (organIndex > 0 && loaded <= 0 && hwRunning && g_pipeConnected.load() &&
                 !g_consoleBooting.load() && !IsAnyOrganLoading() && !IsOrganRequesting(organIndex))
             {

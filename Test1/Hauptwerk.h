@@ -10,6 +10,7 @@ bool SendBiduleOscFileSaveAs(const std::wstring& profilePath, unsigned short por
 bool SendBiduleOscPlay(bool play, unsigned short port = 3210);
 bool SendBiduleOscStringCommand(const std::wstring& address, const std::wstring& value, unsigned short port = 3210);
 bool SendBiduleOscFloatCommand(const std::wstring& address, float value, unsigned short port = 3210);
+bool SendBiduleOscIntCommand(const std::wstring& address, int value, unsigned short port = 3210);
 
 // GAIN_xxx plugin value memory. The GAIN plugins drop host-set (OSC) gain values
 // when Bidule saves the profile, so the bridge remembers the gains per profile in
@@ -19,6 +20,9 @@ void BiduleGainMemorySave(const std::wstring& profilePath);
 void BiduleGainMemoryNoteSent(const std::string& oscAddress, float value);
 // Returns the value to report to the Stream Deck (stored value while restoring).
 float BiduleGainMemoryOnEcho(const std::string& target, float value);
+// Sets the DSP modes (/DSP_xxx/Mode) and the Matrix crosspoints from the organ's
+// rank audio options once the just-opened Bidule profile is loaded.
+void BiduleAudioRoutingArm(const std::wstring& uniqueOrganId);
 void CloseBiduleProcess();
 std::wstring DetectBiduleExePath();
 bool IsBiduleWindowVisible();

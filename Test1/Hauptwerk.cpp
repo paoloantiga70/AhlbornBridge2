@@ -970,6 +970,66 @@ bool SendBiduleOscFloatCommand(const std::wstring& address, float value, unsigne
     return ok;
 }
 
+// Sends an OSC message with a single int32 argument (tag ",i").
+bool SendBiduleOscIntCommand(const std::wstring& address, int value, unsigned short port)
+{
+    if (address.empty())
+        return false;
+
+    LoadBiduleOscPorts();
+    if (!IsBiduleOscOutEnabled())
+    {
+        printf("[BiduleOSC] Output disabled in settings; skipping %S.\n", address.c_str());
+        return false;
+    }
+    if (port == 3210)
+        port = static_cast<unsigned short>(GetBiduleOscOutPort());
+
+    int utf8AddrLen = WideCharToMultiByte(CP_UTF8, 0, address.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (utf8AddrLen <= 1)
+        return false;
+    std::string addressUtf8(static_cast<size_t>(utf8AddrLen - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, address.c_str(), -1, addressUtf8.data(), utf8AddrLen, nullptr, nullptr);
+
+    auto appendOscString = [](std::vector<char>& buffer, const std::string& text)
+    {
+        buffer.insert(buffer.end(), text.begin(), text.end());
+        buffer.push_back('\0');
+        while (buffer.size() % 4 != 0)
+            buffer.push_back('\0');
+    };
+
+    std::vector<char> packet;
+    appendOscString(packet, addressUtf8);
+    appendOscString(packet, ",i");
+    uint32_t be = htonl(static_cast<uint32_t>(value));
+    const char* p = reinterpret_cast<const char*>(&be);
+    packet.insert(packet.end(), p, p + sizeof(be));
+
+    WSADATA wsa = {};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+        return false;
+    SOCKET sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == INVALID_SOCKET)
+    {
+        WSACleanup();
+        return false;
+    }
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int sent = sendto(sock, packet.data(), static_cast<int>(packet.size()), 0,
+        reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    closesocket(sock);
+    WSACleanup();
+
+    bool ok = (sent == static_cast<int>(packet.size()));
+    if (ok)
+        printf("[BiduleOSC] Sent %S %d to 127.0.0.1:%u\n", address.c_str(), value, static_cast<unsigned>(port));
+    return ok;
+}
+
 namespace
 {
     std::mutex g_gainMemMutex;
@@ -1543,6 +1603,191 @@ bool LaunchHauptwerkAndDismissWelcome()
 }
 
 // ===========================================================================
+// Bidule audio routing from the organ's rank audio options
+// ===========================================================================
+//
+// After the organ's Bidule profile is loaded, the DSPs and the Matrix are set from
+// the AudioOutputRankMapping section of the organ settings:
+//   * <utrnc> 1 (full release samples) -> DSPs in Bypass, > 1 (truncated) -> Processing;
+//   * the physical outputs reached by the ranks' <ugrp> audio groups select the Matrix
+//     crosspoints feeding the DSPs.
+// Bidule sends the saved DSP/GAIN parameters on port 5000 while it loads the profile
+// (several bursts: at load, at /play, at gain restore). The profile counts as loaded
+// when those messages have been quiet for a while; a timer applies the routing anyway
+// when Bidule sends nothing.
+
+namespace
+{
+    std::mutex g_routingMutex;
+    std::wstring g_routingOrganId;
+    unsigned g_routingGen = 0;
+    bool g_routingEchoSeen = true;
+    ULONGLONG g_routingArmTick = 0;
+    ULONGLONG g_routingFirstEchoTick = 0;
+    ULONGLONG g_routingLastEchoTick = 0;
+
+    constexpr ULONGLONG kRoutingPendingMs = 60000;
+    constexpr ULONGLONG kRoutingQuietMs = 1500;     // no DSP/GAIN message for this long = load finished
+    constexpr ULONGLONG kRoutingMaxWaitMs = 10000;  // from the first message, in case Bidule keeps streaming
+    constexpr DWORD kRoutingFallbackMs = 15000;
+
+    void ApplyBiduleAudioRouting(const std::wstring& uniqueOrganId)
+    {
+        OrganAudioConfigSummary audio = AnalyzeOrganAudioConfig(uniqueOrganId);
+        if (!audio.found)
+        {
+            printf("[AudioRouting] Organ %S: no rank audio options in '%S'; DSP mode and Matrix left unchanged.\n",
+                   uniqueOrganId.c_str(), audio.configPath.c_str());
+            return;
+        }
+
+        int truncation = audio.DominantTruncation();
+        bool bypass = truncation <= 1;
+        printf("[AudioRouting] Organ %S: truncation %d (%S)%s -> DSPs %s.\n",
+               uniqueOrganId.c_str(), truncation, TruncationModeLabel(truncation).c_str(),
+               audio.truncationCounts.size() > 1 ? " [mixed, most ranks]" : "",
+               bypass ? "Bypass" : "Processing");
+
+        const wchar_t* mode = bypass ? L"Bypass" : L"Processing";
+        for (const wchar_t* dsp : { L"DSP_FRONT", L"DSP_SIDE", L"DSP_REAR" })
+            SendBiduleOscStringCommand(std::wstring(L"/") + dsp + L"/Mode", mode);
+
+        // Matrix inputs are the Hauptwerk output channel pairs (In_1 = channels 1-2 FRONT,
+        // In_2 = 3-4 SIDE, In_3 = 5-6 REAR SURROUND, ...); outputs 1..3 feed DSP front,
+        // side and rear. Collect the inputs reached by the audio groups of the organ's ranks.
+        std::map<int, AudioGroupOutputs> groupOutputs = ReadAudioGroupOutputs();
+        bool used[4] = {};
+        for (const auto& [group, count] : audio.groupCounts)
+        {
+            auto it = groupOutputs.find(group);
+            if (it == groupOutputs.end() || it->second.outputs.empty())
+            {
+                printf("[AudioRouting]   group %d (%d rank(s)): no physical output found.\n", group, count);
+                continue;
+            }
+            for (const auto& out : it->second.outputs)
+            {
+                int input = out.firstChannel > 0 ? (out.firstChannel + 1) / 2 : 0;
+                printf("[AudioRouting]   group %d '%S' (%d rank(s)) -> output %d '%S' channels %d-%d -> Matrix In_%d\n",
+                       group, it->second.name.c_str(), count, out.id, out.name.c_str(),
+                       out.firstChannel, out.firstChannel + 1, input);
+                if (input >= 1 && input <= 3)
+                    used[input] = true;
+            }
+        }
+        if (!used[1] && !used[2] && !used[3])
+        {
+            printf("[AudioRouting] No Matrix input 1..3 is reached by the organ's audio groups; Matrix left unchanged.\n");
+            return;
+        }
+
+        // Each DSP takes its own input when used, otherwise the nearest one that is:
+        // FRONT only -> In_1 to all; FRONT + REAR SURROUND -> In_1 front, In_3 side and rear;
+        // FRONT + SIDE + REAR SURROUND -> In_1 front, In_2 side, In_3 rear.
+        auto pick = [&used](int a, int b, int c) { return used[a] ? a : (used[b] ? b : c); };
+        int source[4] = { 0, pick(1, 2, 3), pick(2, 3, 1), pick(3, 2, 1) };
+        bool on[4][4] = {};
+        for (int out = 1; out <= 3; ++out)
+            on[source[out]][out] = true;
+
+        // Switch the unused crosspoints off first, then the used ones on.
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            bool value = pass == 1;
+            for (int in = 1; in <= 3; ++in)
+            {
+                for (int out = 1; out <= 3; ++out)
+                {
+                    if (on[in][out] != value)
+                        continue;
+                    wchar_t address[48];
+                    swprintf_s(address, L"/Matrix/_In_%d_Out_%d", in, out);
+                    SendBiduleOscIntCommand(address, value ? 1 : 0);
+                }
+            }
+        }
+    }
+
+    void ScheduleBiduleAudioRoutingFallback(unsigned gen)
+    {
+        std::thread([gen]()
+        {
+            Sleep(kRoutingFallbackMs);
+            std::wstring uid;
+            {
+                std::lock_guard<std::mutex> lock(g_routingMutex);
+                if (gen != g_routingGen || g_routingOrganId.empty() || g_routingEchoSeen)
+                    return;
+                g_routingEchoSeen = true;
+                uid = g_routingOrganId;
+            }
+            printf("[AudioRouting] No DSP parameters from Bidule; applying the audio routing now.\n");
+            ApplyBiduleAudioRouting(uid);
+        }).detach();
+    }
+
+    // Waits until Bidule stops sending the profile's DSP/GAIN parameters.
+    void WaitBiduleProfileQuietThenApply(unsigned gen)
+    {
+        std::thread([gen]()
+        {
+            std::wstring uid;
+            ULONGLONG waited = 0;
+            for (;;)
+            {
+                Sleep(100);
+                std::lock_guard<std::mutex> lock(g_routingMutex);
+                if (gen != g_routingGen || g_routingOrganId.empty())
+                    return;
+                ULONGLONG now = GetTickCount64();
+                waited = now - g_routingFirstEchoTick;
+                if (now - g_routingLastEchoTick >= kRoutingQuietMs || waited >= kRoutingMaxWaitMs)
+                {
+                    uid = g_routingOrganId;
+                    break;
+                }
+            }
+            printf("[AudioRouting] Bidule profile loaded (parameters settled after %llu ms); applying the audio routing.\n",
+                   static_cast<unsigned long long>(waited));
+            ApplyBiduleAudioRouting(uid);
+        }).detach();
+    }
+
+    // Called for every DSP/GAIN parameter received on port 5000.
+    void BiduleAudioRoutingOnProfileEcho()
+    {
+        unsigned gen;
+        {
+            std::lock_guard<std::mutex> lock(g_routingMutex);
+            if (g_routingOrganId.empty())
+                return;
+            ULONGLONG now = GetTickCount64();
+            g_routingLastEchoTick = now;
+            if (g_routingEchoSeen || now - g_routingArmTick > kRoutingPendingMs)
+                return;
+            g_routingEchoSeen = true;
+            g_routingFirstEchoTick = now;
+            gen = g_routingGen;
+        }
+        WaitBiduleProfileQuietThenApply(gen);
+    }
+}
+
+void BiduleAudioRoutingArm(const std::wstring& uniqueOrganId)
+{
+    unsigned gen;
+    {
+        std::lock_guard<std::mutex> lock(g_routingMutex);
+        g_routingOrganId = uniqueOrganId;
+        g_routingEchoSeen = uniqueOrganId.empty();
+        g_routingArmTick = GetTickCount64();
+        gen = ++g_routingGen;
+    }
+    if (!uniqueOrganId.empty())
+        ScheduleBiduleAudioRoutingFallback(gen);
+}
+
+// ===========================================================================
 // Incoming OSC listeners (DSP parameters on 5000, audio levels on 5001)
 // ===========================================================================
 //
@@ -2038,6 +2283,9 @@ namespace
             printf("[OSC] Malformed address '%s' — ignored.\n", msg.address.c_str());
             return;
         }
+        if (&table == &g_dspCommands &&
+            (target.rfind("DSP_", 0) == 0 || target.rfind("GAIN_", 0) == 0))
+            BiduleAudioRoutingOnProfileEcho();
         for (const auto& cmd : table)
         {
             if (cmd.param == param)

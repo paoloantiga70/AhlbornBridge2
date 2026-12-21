@@ -1309,6 +1309,7 @@ namespace
         if (GetFileAttributesW(emptyProfile.c_str()) != INVALID_FILE_ATTRIBUTES)
         {
             SendBiduleOscOpenProfile(emptyProfile);
+            BiduleAudioRoutingArm(std::wstring());
             g_biduleEmptyLoaded.store(true);
             Sleep(200);
         }
@@ -2402,6 +2403,7 @@ namespace
 								{
 									SendBiduleOscOpenProfile(targetProfilePath);
 									BiduleGainMemoryArmRestore(isDefaultProfileFallback ? std::wstring() : targetProfilePath);
+									BiduleAudioRoutingArm(GetInstalledOrganUniqueId(loadedInstalledOrganIndex));
 										g_biduleEmptyLoaded.store(false);
 										Sleep(200);
 
@@ -2993,6 +2995,11 @@ namespace
                                     SaveLastLoadedOrgan(uid);
                                     int nMapped = BuildOrganStopMappings(uid);
                                     printf("[OrganLoadingWatch] BuildOrganStopMappings: %d stop(s) mapped.\n", nMapped);
+                                    {
+                                        OrganAudioConfigSummary audio = AnalyzeOrganAudioConfig(uid);
+                                        printf("[RankAudio] Organ %d: %S\n", loadedIdx,
+                                               FormatOrganAudioConfigSummary(audio).c_str());
+                                    }
                                     // Start the config-file watcher so that any stop assignment
                                     // made in Hauptwerk while this organ is loaded triggers a
                                     // rebuild of OrganStopMappings without requiring a reload.

@@ -33,7 +33,7 @@ WizardStyle=modern
 ; Includi i file di build dalla cartella contenente questo .iss. Metti qui l'eseguibile, le DLL e le risorse.
 [Files]
 ; Includi tutto il contenuto della cartella di build (se metti lo .iss in quella cartella)
-Source: "*"; DestDir: "{app}"; Excludes: "*.pdb,*.iss,Output\*,Output"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "*"; DestDir: "{app}"; Excludes: "*.pdb,*.iss,Output\*,Output,\Bidule_profiles"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Include ProcessManagerService.exe from a validated compile-time source.
 Source: "{#ServiceExeSource}"; DestDir: "{app}"; DestName: "ProcessManagerService.exe"; Flags: ignoreversion
 ; Changelog — read at runtime to show What's New on first launch after update.
@@ -44,6 +44,12 @@ Source: "Icons\*"; DestDir: "{userappdata}\AhlbornBridge2\Icons"; Flags: ignorev
 
 ; Blocchi MIDI pronti (SysFunctionSwitchInputOutput / SysFunctionCCInputOutput) applicati agli organi al caricamento.
 Source: "Config_patch\*.xml"; DestDir: "{userappdata}\AhlbornBridge2\Config_patch"; Flags: ignoreversion
+
+; Profili Bidule modello (Default = template per organi senza profilo, Empty = caricato allo scarico).
+; Il runtime li legge da %APPDATA%\AhlbornBridge2\BiduleProfiles: vengono sempre aggiornati.
+; I profili degli organi "<nome> (PresetNN).bidule" dell'utente non vengono toccati.
+Source: "Bidule_profiles\Default.bidule"; DestDir: "{userappdata}\AhlbornBridge2\BiduleProfiles"; Flags: ignoreversion
+Source: "Bidule_profiles\Empty.bidule"; DestDir: "{userappdata}\AhlbornBridge2\BiduleProfiles"; Flags: ignoreversion
 
 ; Settings.xml viene distribuito VUOTO (0 byte) in %APPDATA% solo se non esiste gia.
 ; Un file vuoto fa fallire TryReadSettingsXml sul controllo di dimensione, quindi
@@ -118,6 +124,10 @@ end;
 
 [Run]
 Filename: "{app}\AhlbornBridge.exe"; Description: "Avvia AhlbornBridge2"; Flags: nowait postinstall skipifsilent
+
+[InstallDelete]
+; Vecchia copia (non usata dal runtime) dei profili Bidule nella cartella programma.
+Type: filesandordirs; Name: "{app}\Bidule_profiles"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\logs"

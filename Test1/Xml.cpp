@@ -6,6 +6,7 @@
 
 #include <string>
 #include <map>
+#include <functional>
 #include <set>
 #include <vector>
 #include <algorithm>
@@ -6122,9 +6123,37 @@ namespace
 
         unsigned long long created = 0;
         if (!GetFileCreationTime64(GetPresetFilePath(uniqueOrganId, PresetFile::Config, 0), created))
-            return changed;
+        {
+            // No organ settings and no cache in use. When the preset had files (it
+            // was fingerprinted) they were deleted by hand: the preset in use restarts
+            // empty with the first free number, so the next files Hauptwerk writes do
+            // not inherit the name of the deleted preset. A preset just created and
+            // still waiting for its files is left alone.
+            if (CachePresetFileExists(GetPresetFilePath(uniqueOrganId, PresetFile::Cache, 0)))
+                return changed;
+            if (meta.presets[meta.current].configCreated == 0)
+                return changed;
+            int n = 1;
+            while (onDisk.count(n) ||
+                   (n != meta.current && CachePresetFileExists(GetPresetBiduleProfilePath(uniqueOrganId, n))))
+                ++n;
+            printf("[CachePreset] Organ %S: organ settings and cache deleted; Preset%02d reset to an empty Preset%02d.\n",
+                   uniqueOrganId.c_str(), meta.current, n);
+            meta.presets.erase(meta.current);
+            meta.current = n;
+            meta.presets[n] = { DefaultPresetName(n), std::wstring(), 0 };
+            AdoptActiveBiduleProfileAsPreset(uniqueOrganId, n);
+            return true;
+        }
 
         CachePresetMeta& cm = meta.presets[meta.current];
+        if (cm.configCreated == 0 && cm.date.empty())
+        {
+            // Empty preset: its organ settings were just written by Hauptwerk.
+            cm.configCreated = created;
+            cm.date = FileTimeToPresetDate(created);
+            return true;
+        }
         bool regenerated;
         if (cm.configCreated != 0)
         {
@@ -6211,8 +6240,18 @@ namespace
         meta.current = n;
         if (activeMeta.name.empty())
             activeMeta.name = DefaultPresetName(n);
-        if (activeMeta.date.empty())
+        unsigned long long created = 0;
+        if (GetFileCreationTime64(GetPresetFilePath(uniqueOrganId, PresetFile::Config, 0), created))
+        {
+            activeMeta.configCreated = created;
+            if (activeMeta.date.empty())
+                activeMeta.date = FileTimeToPresetDate(created);
+        }
+        else if (activeMeta.date.empty() &&
+                 CachePresetFileExists(GetPresetFilePath(uniqueOrganId, PresetFile::Cache, 0)))
+        {
             activeMeta.date = CachePresetTimestampString();
+        }
         meta.presets[n] = activeMeta;
         SerializeAndPersistPresetMeta(all);
         printf("[CachePreset] Organ %S: CurrentPresetUsed = %02d.\n", uniqueOrganId.c_str(), n);
@@ -6305,6 +6344,242 @@ std::vector<HauptwerkCachePreset> EnumerateCachePresets(const std::wstring& uniq
         if (p.name.empty())
             p.name = DefaultPresetName(n);
         result.push_back(p);
+    }
+    return result;
+}
+
+// ===================== Rank audio settings =====================
+
+bool OrganAudioConfigSummary::IsTruncated() const
+{
+    for (const auto& [value, count] : truncationCounts)
+        if (value > 1 && count > 0)
+            return true;
+    return false;
+}
+
+int OrganAudioConfigSummary::DominantTruncation() const
+{
+    int best = 0, bestCount = 0;
+    for (const auto& [value, count] : truncationCounts)
+        if (count > bestCount) { best = value; bestCount = count; }
+    return best;
+}
+
+std::vector<RankAudioSettings> ReadRankAudioSettings(const std::wstring& configPath)
+{
+    std::vector<RankAudioSettings> result;
+    std::wstring xml = ReadFileToWString(configPath);
+    if (xml.empty())
+        return result;
+
+    const std::wstring kOpen = L"<ObjectList ObjectType=\"AudioOutputRankMapping\">";
+    size_t start = xml.find(kOpen);
+    if (start == std::wstring::npos)
+        return result;
+    start += kOpen.size();
+    size_t end = xml.find(L"</ObjectList>", start);
+    if (end == std::wstring::npos)
+        end = xml.size();
+
+    size_t pos = start;
+    while (pos < end)
+    {
+        size_t o = xml.find(L"<o>", pos);
+        if (o == std::wstring::npos || o >= end)
+            break;
+        size_t oEnd = xml.find(L"</o>", o);
+        if (oEnd == std::wstring::npos || oEnd > end)
+            break;
+        std::wstring node = xml.substr(o + 3, oEnd - o - 3);
+        pos = oEnd + 4;
+
+        UINT rank = 0, group = 0, format = 0, trunc = 0;
+        if (!TryGetTagValue(node, L"<utrnc>", L"</utrnc>", trunc))
+            continue;   // routing-only node
+        TryGetTagValue(node, L"<rank>", L"</rank>", rank);
+        TryGetTagValue(node, L"<ugrp>", L"</ugrp>", group);
+        TryGetTagValue(node, L"<uchfm>", L"</uchfm>", format);
+        RankAudioSettings r;
+        r.rank = static_cast<int>(rank);
+        r.group = static_cast<int>(group);
+        r.channelFormat = static_cast<int>(format);
+        r.truncation = static_cast<int>(trunc);
+        result.push_back(r);
+    }
+    return result;
+}
+
+OrganAudioConfigSummary AnalyzeOrganAudioConfig(const std::wstring& uniqueOrganId, int presetNumber)
+{
+    OrganAudioConfigSummary s;
+    int slot = 0;
+    if (presetNumber > 0 && presetNumber != GetCurrentCachePresetNumber(uniqueOrganId))
+        slot = presetNumber;
+    s.configPath = GetPresetFilePath(uniqueOrganId, PresetFile::Config, slot);
+    if (s.configPath.empty() || !CachePresetFileExists(s.configPath))
+        return s;
+    s.ranks = ReadRankAudioSettings(s.configPath);
+    s.found = !s.ranks.empty();
+    for (const auto& r : s.ranks)
+    {
+        ++s.truncationCounts[r.truncation];
+        ++s.groupCounts[r.group];
+        ++s.channelFormatCounts[r.channelFormat];
+    }
+    return s;
+}
+
+std::wstring TruncationModeLabel(int truncation)
+{
+    static const wchar_t* const kLabels[] = {
+        L"Normal (full release samples)",
+        L"Simulated dry, short decay (2' C @120 ms)",
+        L"Simulated dry, med decay (2' C @150 ms)",
+        L"Simulated dry, long decay (2' C @180 ms)",
+        L"Simulated dry, long decay (2' C @250 ms)",
+        L"Simulated dry, long decay (2' C @350 ms)",
+        L"Simulated dry, long decay (2' C @500 ms)",
+        L"Simulated dry, long decay (2' C @750 ms)",
+        L"Simulated semi-dry, long decay (2' C @1 s)",
+        L"Simulated semi-dry, long decay (2' C @1.5 s)",
+        L"Simulated semi-dry, long decay (2' C @2 s)",
+        L"Simulated semi-dry, long decay (2' C @2.5 s)",
+        L"Simulated semi-dry, long decay (2' C @3 s)",
+        L"Simulated semi-dry, long decay (2' C @3.5 s)",
+        L"Simulated semi-dry, long decay (2' C @4 s)",
+        L"Simulated semi-dry, long decay (2' C @4.5 s)",
+        L"Simulated semi-dry, long decay (2' C @5 s)",
+    };
+    if (truncation >= 1 && truncation <= static_cast<int>(sizeof(kLabels) / sizeof(kLabels[0])))
+        return std::to_wstring(truncation) + L" - " + kLabels[truncation - 1];
+    return std::to_wstring(truncation) + L" - Unknown";
+}
+
+std::wstring FormatOrganAudioConfigSummary(const OrganAudioConfigSummary& summary)
+{
+    if (!summary.found)
+        return L"no rank audio settings";
+    auto counts = [](const std::map<int, int>& m) {
+        std::wstring out;
+        for (const auto& [value, count] : m)
+        {
+            if (!out.empty()) out += L", ";
+            out += std::to_wstring(value) + L" x" + std::to_wstring(count);
+        }
+        return out;
+    };
+    std::wstring trunc;
+    for (const auto& [value, count] : summary.truncationCounts)
+    {
+        if (!trunc.empty()) trunc += L"; ";
+        trunc += TruncationModeLabel(value) + L" x" + std::to_wstring(count);
+    }
+    return std::to_wstring(summary.ranks.size()) + L" ranks, " +
+           (summary.IsTruncated() ? L"TRUNCATED" : L"ORIGINAL") + L" samples | truncation: " + trunc +
+           L" | groups: " + counts(summary.groupCounts) +
+           L" | uchfm: " + counts(summary.channelFormatCounts);
+}
+
+std::map<int, AudioGroupOutputs> ReadAudioGroupOutputs()
+{
+    std::map<int, AudioGroupOutputs> result;
+
+    std::wstring userDataRoot = s_rootHauptwerkUserData;
+    if (userDataRoot.empty())
+    {
+        std::wstring xml;
+        if (TryReadSettingsXml(xml))
+        {
+            std::wstring opts;
+            if (TryGetSection(xml, L"Options", opts))
+                TryGetTagStringValue(opts, L"<RootFolder_HauptwerkUserData>",
+                                     L"</RootFolder_HauptwerkUserData>", userDataRoot);
+        }
+    }
+    if (userDataRoot.empty())
+        return result;
+    if (userDataRoot.back() == L'\\' || userDataRoot.back() == L'/')
+        userDataRoot.pop_back();
+
+    std::wstring hwXml = ReadFileToWString(userDataRoot + L"\\Config0-GeneralSettings\\Config.Config_Hauptwerk_xml");
+    if (hwXml.empty())
+        return result;
+
+    auto forEachObject = [&hwXml](const wchar_t* objectType, const std::function<void(const std::wstring&)>& fn)
+    {
+        std::wstring open = std::wstring(L"<ObjectList ObjectType=\"") + objectType + L"\">";
+        size_t start = hwXml.find(open);
+        if (start == std::wstring::npos)
+            return;
+        start += open.size();
+        size_t end = hwXml.find(L"</ObjectList>", start);
+        if (end == std::wstring::npos)
+            end = hwXml.size();
+        size_t pos = start;
+        while (pos < end)
+        {
+            size_t o = hwXml.find(L"<o>", pos);
+            if (o == std::wstring::npos || o >= end)
+                break;
+            size_t oEnd = hwXml.find(L"</o>", o);
+            if (oEnd == std::wstring::npos || oEnd > end)
+                break;
+            fn(hwXml.substr(o + 3, oEnd - o - 3));
+            pos = oEnd + 4;
+        }
+    };
+
+    forEachObject(L"AudioOutputSystem", [&result](const std::wstring& node)
+    {
+        UINT id = 0;
+        if (!TryGetTagValue(node, L"<id>", L"</id>", id))
+            return;
+        AudioGroupOutputs& g = result[static_cast<int>(id)];
+        g.group = static_cast<int>(id);
+        TryGetTagStringValue(node, L"<nam>", L"</nam>", g.name);
+    });
+
+    std::map<int, AudioPhysicalOutput> physical;
+    std::map<int, std::vector<int>> groupOutputIds;
+    forEachObject(L"AudioOutputUnit", [&physical, &groupOutputIds](const std::wstring& node)
+    {
+        UINT id = 0;
+        if (!TryGetTagValue(node, L"<id>", L"</id>", id))
+            return;
+        UINT grp = 0;
+        if (TryGetTagValue(node, L"<grp>", L"</grp>", grp))
+        {
+            std::vector<int>& ids = groupOutputIds[static_cast<int>(grp)];
+            for (int n = 1; n <= 32; ++n)
+            {
+                std::wstring open = L"<ax" + std::to_wstring(n) + L"out>";
+                std::wstring close = L"</ax" + std::to_wstring(n) + L"out>";
+                UINT out = 0;
+                if (TryGetTagValue(node, open.c_str(), close.c_str(), out))
+                    ids.push_back(static_cast<int>(out));
+            }
+            return;
+        }
+        AudioPhysicalOutput p;
+        p.id = static_cast<int>(id);
+        TryGetTagStringValue(node, L"<nam>", L"</nam>", p.name);
+        UINT ch = 0;
+        if (TryGetTagValue(node, L"<ch1dvch>", L"</ch1dvch>", ch))
+            p.firstChannel = static_cast<int>(ch);
+        physical[p.id] = p;
+    });
+
+    for (const auto& [grp, ids] : groupOutputIds)
+    {
+        AudioGroupOutputs& g = result[grp];
+        g.group = grp;
+        for (int id : ids)
+        {
+            auto it = physical.find(id);
+            if (it != physical.end())
+                g.outputs.push_back(it->second);
+        }
     }
     return result;
 }
