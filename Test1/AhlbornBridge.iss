@@ -64,6 +64,7 @@ Source: "Settings.xml"; DestDir: "{userappdata}\AhlbornBridge2"; Flags: onlyifdo
 
 [Icons]
 Name: "{group}\AhlbornBridge2"; Filename: "{app}\AhlbornBridge.exe"; IconFilename: "{userappdata}\AhlbornBridge2\Icons\AhlbornBridge.ico"
+Name: "{group}\AhlbornBridge2 Quick Guide"; Filename: "{app}\QuickGuide.html"
 Name: "{group}\Uninstall AhlbornBridge2"; Filename: "{uninstallexe}"
 Name: "{userdesktop}\AhlbornBridge2"; Filename: "{app}\AhlbornBridge.exe"; Tasks: desktopicon
 Name: "{userstartup}\AhlbornBridge2"; Filename: "{app}\AhlbornBridge.exe"; Tasks: autostart

@@ -3000,6 +3000,9 @@ namespace
                                         printf("[RankAudio] Organ %d: %S\n", loadedIdx,
                                                FormatOrganAudioConfigSummary(audio).c_str());
                                     }
+                                    // Presets still called "Preset NN" get a name from their rank options.
+                                    if (AutoNameCachePresets(uid) > 0)
+                                        NotifyStreamDeckPresets(loadedIdx);
                                     // Start the config-file watcher so that any stop assignment
                                     // made in Hauptwerk while this organ is loaded triggers a
                                     // rebuild of OrganStopMappings without requiring a reload.

@@ -181,8 +181,8 @@ static std::map<std::string, int> g_gaugeValueByContext;
 // Hauptwerk display (Stream Deck +XL encoders). Key 28 (Hauptwerk level meter)
 // toggles g_hwActive; dial 5 cycles the mode; dials 0-4 show the values that
 // will be received via SysEx from Hauptwerk's Display Port (B).
-enum HwDisplayMode { HW_MODE_AUDIO = 0, HW_MODE_PITCH = 1, HW_MODE_PLAYER = 2, HW_MODE_EQ = 3 };
-constexpr int kHwModeCount = 4;
+enum HwDisplayMode { HW_MODE_AUDIO = 0, HW_MODE_PITCH = 1, HW_MODE_PLAYER = 2, HW_MODE_EQ = 3, HW_MODE_PRESET = 4 };
+constexpr int kHwModeCount = 5;
 // Main mode selected by the level meter keys 28-31.
 enum HwMainMode { MAIN_HAUPTWERK = 0, MAIN_DSP_FRONT = 1, MAIN_DSP_SIDE = 2, MAIN_DSP_REAR = 3 };
 enum DspSubMode { DSP_SUB_AUDIO = 0, DSP_SUB_REVERB = 1, DSP_SUB_EQ = 2 };
@@ -342,9 +342,20 @@ static int g_eqLast = 0;                  // EQ shown in detail on display 3
 static ULONGLONG g_eqDialDownTick[3] = { 0, 0, 0 };
 static std::atomic<unsigned> g_eqPressGen[3];
 static std::atomic<bool> g_eqHoldFired[3];
-// Display 3 dial held this long resets the whole EQ in use.
+// An EQ dial (0..2) held this long outside edit mode resets that whole EQ.
 constexpr ULONGLONG kEqResetHoldMs = 1000;
-static std::atomic<unsigned> g_eqResetGen{ 0 };
+// Plugin window of each EQ (/EQ_xxx/Open_UI), toggled by the display 3 dial.
+static bool g_eqUiOpen[3] = { false, false, false };
+// PRESET page (organ loaded): a dial 0..4 held this long switches to the
+// selected preset (Hauptwerk unloads and reloads the organ).
+constexpr ULONGLONG kPresetSwitchHoldMs = 1000;
+static std::atomic<unsigned> g_presetPressGen{ 0 };
+static std::atomic<bool> g_presetHoldFired{ false };
+static std::atomic<bool> g_presetDialDown{ false };
+// Organ whose preset switch is in progress (0 = none) and when it was sent.
+static std::atomic<int> g_presetSwitchOrgan{ 0 };
+static std::atomic<ULONGLONG> g_presetSwitchTick{ 0 };
+constexpr ULONGLONG kPresetSwitchGuardMs = 120000;
 static int EqIndexFromTarget(const std::string& t)
 {
     for (int i = 0; i < 3; ++i) if (t == kEqTargets[i]) return i;
@@ -1947,6 +1958,7 @@ static std::string HwModeName(int mode)
     case HW_MODE_PITCH:  return "PITCH";
     case HW_MODE_PLAYER: return "PLAYER";
     case HW_MODE_EQ:     return "EQ";
+    case HW_MODE_PRESET: return "PRESET";
     default:             return "AUDIO";
     }
 }
@@ -1982,6 +1994,7 @@ static std::string CurrentSubName()
 
 static size_t Utf8Length(const std::string& s);
 static std::string FitTextXml(const std::string& s, size_t maxChars);
+static std::string BuildPresetPanelSvg(int segment, int loadedOrgan = 0);
 
 // With presetNumber > 0 the badge shows the organ name on one line and the
 // preset in use below it; otherwise the name wraps on up to two lines.
@@ -2250,7 +2263,7 @@ static std::string BuildHwEqSvg(int ei)
 static std::string BuildHwEqDetailSvg()
 {
     int ei, sel;
-    bool edit, known;
+    bool edit, known, uiOpen;
     float db;
     {
         std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
@@ -2259,6 +2272,7 @@ static std::string BuildHwEqDetailSvg()
         edit = g_eqEdit[ei];
         known = g_eq[ei].known[sel];
         db = g_eq[ei].db[sel];
+        uiOpen = g_eqUiOpen[ei];
     }
     const std::string color = kGainColors[ei];
     std::string s = HwSvgOpenTinted(color);
@@ -2278,7 +2292,8 @@ static std::string BuildHwEqDetailSvg()
     if (b > a)
         s += "<rect x='" + std::to_string(a) + "' y='" + std::to_string(y) + "' width='" + std::to_string(b - a) + "' height='" + std::to_string(h) + "' fill='" + color + "'/>";
     s += "<rect x='" + std::to_string(zx - 1) + "' y='" + std::to_string(y - 6) + "' width='2' height='" + std::to_string(h + 12) + "' fill='#ffffff'/>";
-    s += "<text x='100' y='97' font-family='Arial' font-size='8' fill='#8a8f98' text-anchor='middle'>HOLD: ALL BANDS 0 dB</text>";
+    s += std::string("<text x='100' y='97' font-family='Arial' font-size='8' fill='") + (uiOpen ? color : std::string("#8a8f98")) +
+         "' text-anchor='middle'>" + (uiOpen ? "PRESS: CLOSE EQ WINDOW" : "PRESS: OPEN EQ WINDOW") + "</text>";
     return s + "</svg>";
 }
 
@@ -2287,18 +2302,19 @@ static std::string BuildHwEqHelpSvg()
 {
     std::string s = HwSvgOpen();
     s += "<text x='12' y='19' font-family='Arial' font-size='14' font-weight='bold' fill='#e6edf3'>GRAPHIC <tspan fill='#e8d9a8'>EQ</tspan></text>";
-    static const char* const rows[5][2] = {
-        { "ROTATE", "select band / value" },
-        { "PRESS",  "edit on / off" },
-        { "HOLD",   "band to 0 dB" },
-        { "TAP",    "select + edit" },
-        { "DIAL 3", "hold: whole EQ 0 dB" },
+    static const char* const rows[6][2] = {
+        { "ROTATE",    "select band / value" },
+        { "PRESS",     "edit on / off" },
+        { "HOLD",      "whole EQ 0 dB" },
+        { "EDIT+HOLD", "band 0 dB" },
+        { "TAP",       "select + edit" },
+        { "\xE2\x97\x80 DIAL", "EQ window open / close" },
     };
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 6; ++i)
     {
-        int y = 36 + i * 13;
+        int y = 33 + i * 12;
         s += "<text x='12' y='" + std::to_string(y) + "' font-family='Arial' font-size='10' font-weight='bold' fill='#e8d9a8'>" + rows[i][0] + "</text>";
-        s += "<text x='66' y='" + std::to_string(y) + "' font-family='Arial' font-size='10' fill='#c9ced6'>" + rows[i][1] + "</text>";
+        s += "<text x='76' y='" + std::to_string(y) + "' font-family='Arial' font-size='10' fill='#c9ced6'>" + rows[i][1] + "</text>";
     }
     return s + "</svg>";
 }
@@ -2349,6 +2365,16 @@ static std::string BuildHwDisplaySvg(int displayIndex)
             }
             return BuildDspReverbTimeSvg(MainModeName(main), rv.timeKnown, rv.timePct);
         }
+    }
+    if (HwSubActive(HW_MODE_PRESET) && displayIndex >= 0 && displayIndex <= 4)
+    {
+        int loaded;
+        {
+            std::lock_guard<std::mutex> sl(g_stateMutex);
+            loaded = g_loadedOrganIndex;
+        }
+        if (loaded > 0)
+            return BuildPresetPanelSvg(displayIndex, loaded);
     }
     if (HwSubActive(HW_MODE_EQ))
     {
@@ -2840,6 +2866,65 @@ static void LoadPanelPreset()
     UpdateAllHwDisplays();
 }
 
+// PRESET page: points the preset browser at the loaded organ and fetches its
+// presets when missing. Returns the loaded organ (0 = none).
+static int BindPresetPageToLoadedOrgan()
+{
+    int loaded;
+    {
+        std::lock_guard<std::mutex> sl(g_stateMutex);
+        loaded = g_loadedOrganIndex;
+    }
+    if (loaded <= 0)
+        return 0;
+    bool need;
+    {
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        if (PanelOrganIndexLocked() != loaded)
+        {
+            g_panelOrganIndex = loaded;
+            g_presetSelPos = -1;
+            g_presetAnimFrom = -1.0;
+        }
+        need = g_presetsOrganIndex != loaded &&
+               (g_presetsRequestedFor != loaded || GetTickCount64() - g_presetsRequestTick > 3000);
+    }
+    if (need)
+        RequestPresets(loaded);
+    return loaded;
+}
+
+// PRESET page hold: switches the loaded organ to the selected preset (the
+// bridge unloads the organ, activates the preset and loads it again).
+static void SwitchLoadedOrganPreset()
+{
+    int loaded = BindPresetPageToLoadedOrgan();
+    if (loaded <= 0)
+        return;
+    int busy = g_presetSwitchOrgan.load();
+    if (busy > 0 && GetTickCount64() - g_presetSwitchTick.load() < kPresetSwitchGuardMs)
+    {
+        Log("[SD] PRESET page: switch already in progress for organ %d", busy);
+        return;
+    }
+    int preset = 0, current = 0;
+    {
+        std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+        if (g_presetsOrganIndex == loaded && g_presetSelPos >= 0 &&
+            g_presetSelPos < static_cast<int>(g_presets.size()))
+        {
+            preset = g_presets[g_presetSelPos].number;
+            current = g_presetsCurrent;
+        }
+    }
+    if (preset <= 0 || preset == current)
+        return;
+    g_presetSwitchOrgan = loaded;
+    g_presetSwitchTick = GetTickCount64();
+    Log("[SD] PRESET page: organ %d preset %d -> %d", loaded, current, preset);
+    LoadPanelPreset();
+}
+
 static size_t Utf8Length(const std::string& s)
 {
     size_t n = 0;
@@ -2869,8 +2954,11 @@ static std::string FitTextXml(const std::string& s, size_t maxChars)
     return XmlEscape(t) + "&#8230;";
 }
 
-static std::string BuildPresetPanelSvg(int segment)
+// loadedOrgan > 0: PRESET page of the Hauptwerk displays (organ loaded), where
+// a held dial switches the preset; segments 0-4 only, display 5 keeps the organ badge.
+static std::string BuildPresetPanelSvg(int segment, int loadedOrgan)
 {
+    const bool loadedPage = loadedOrgan > 0;
     int organ = 0, current = 0, selPos = -1;
     bool havePresets = false;
     std::vector<PresetEntry> presets;
@@ -2880,13 +2968,13 @@ static std::string BuildPresetPanelSvg(int segment)
     ULONGLONG animStart = 0;
     {
         std::lock_guard<std::mutex> pl(g_presetPanelMutex);
-        organ = PanelOrganIndexLocked();
+        organ = loadedPage ? loadedOrgan : PanelOrganIndexLocked();
         havePresets = (g_presetsOrganIndex == organ);
         if (havePresets)
         {
             presets = g_presets;
             current = g_presetsCurrent;
-            selPos = g_presetSelPos;
+            selPos = PanelOrganIndexLocked() == organ ? g_presetSelPos : -1;
             animFrom = g_presetAnimFrom;
             animStart = g_presetAnimStart;
         }
@@ -2963,6 +3051,13 @@ static std::string BuildPresetPanelSvg(int segment)
                     snprintf(buf, sizeof(buf), "<circle cx='%d' cy='22' r='5' fill='%s'/>", cx - 76, green);
                 body += buf;
             }
+            else if (centre && loadedPage)
+            {
+                snprintf(buf, sizeof(buf),
+                    "<text x='784' y='24' font-family='Arial' font-size='10' font-weight='bold' fill='%s' text-anchor='end'>HOLD TO SWITCH</text>",
+                    amber);
+                body += buf;
+            }
         }
         // Mask entries sliding out of dials 3-5.
         body += "<rect width='400' height='100' fill='#0f1115'/><rect x='1000' width='200' height='100' fill='#0f1115'/>";
@@ -2977,10 +3072,21 @@ static std::string BuildPresetPanelSvg(int segment)
     if (!note.empty())
         snprintf(buf, sizeof(buf), "<text x='24' y='86' font-family='Arial' font-size='13' font-weight='bold' fill='%s'>%s</text>",
                  noteError ? red : amber, FitTextXml(note, 40).c_str());
+    else if (loadedPage)
+        snprintf(buf, sizeof(buf), "<text x='24' y='86' font-family='Arial' font-size='13' font-weight='bold' fill='%s'>%s</text>",
+                 pending ? amber : grey,
+                 n == 0 ? "" : (pending ? "HOLD A DIAL 1 s: ORGAN RELOADS" : "TURN TO BROWSE &#183; HOLD TO SWITCH"));
     else
         snprintf(buf, sizeof(buf), "<text x='24' y='86' font-family='Arial' font-size='13' font-weight='bold' fill='#8a929c'>%s</text>",
                  n > 0 ? "TURN TO BROWSE &#183; PUSH TO LOAD" : "PUSH A DIAL TO LOAD");
     body += buf;
+    if (loadedPage && n > 0)
+    {
+        snprintf(buf, sizeof(buf),
+            "<text x='384' y='24' font-family='Arial' font-size='12' font-weight='bold' fill='#8a929c' text-anchor='end' letter-spacing='1'>PRESET <tspan fill='#ffffff'>%d</tspan> / %d</text>",
+            selPos + 1, n);
+        body += buf;
+    }
     for (int x : { 400, 1000 })
     {
         snprintf(buf, sizeof(buf), "<line x1='%d' y1='10' x2='%d' y2='90' stroke='#2a2f36' stroke-width='2'/>", x, x);
@@ -2991,7 +3097,8 @@ static std::string BuildPresetPanelSvg(int segment)
     {
         snprintf(buf, sizeof(buf),
             "<text x='700' y='56' font-family='Arial' font-size='16' font-weight='bold' fill='#8a929c' text-anchor='middle'>%s</text>",
-            !havePresets ? "Reading presets..." : "No presets: the organ loads with its current settings");
+            !havePresets ? "Reading presets..."
+                         : (loadedPage ? "No presets for this organ" : "No presets: the organ loads with its current settings"));
         body += buf;
     }
 
@@ -3580,6 +3687,35 @@ static void SetEqBand(int ei, int band, float db)
     Log("[SD] hwdisplay: %s %s -> %.1f dB (%s)", kEqTargets[ei], kEqParams[band], db, vbuf);
 }
 
+// Every band and OUT of the given EQ back to 0 dB.
+static void ResetWholeEq(int ei)
+{
+    {
+        std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+        ActivateEqLocked(ei);
+        g_eqEdit[ei] = false;
+    }
+    for (int b = 0; b < kEqBands; ++b)
+        SetEqBand(ei, b, 0.0f);
+    Log("[SD] hwdisplay: %s all bands reset to 0 dB", kEqTargets[ei]);
+}
+
+// Opens/closes the plugin window of the EQ in use (/EQ_xxx/Open_UI 1/0).
+static void ToggleEqUi()
+{
+    int ei;
+    bool open;
+    {
+        std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+        ei = g_eqLast;
+        g_eqUiOpen[ei] = !g_eqUiOpen[ei];
+        open = g_eqUiOpen[ei];
+    }
+    PipeSend(std::string("{\"type\":\"biduleOscFloat\",\"address\":\"/") + kEqTargets[ei] +
+             "/Open_UI\",\"value\":" + (open ? "1" : "0") + "}");
+    Log("[SD] hwdisplay: %s Open_UI -> %d", kEqTargets[ei], open ? 1 : 0);
+}
+
 static void PipeSend(const std::string& json)
 {
     std::lock_guard<std::mutex> lk(g_pipeMutex);
@@ -3863,6 +3999,7 @@ static void HandlePipeMessage(const std::string& msg)
                 g_presetPanelNoteTick = GetTickCount64();
             }
             Log("[Pipe] presetLoad failed for organ %d: %s", organ, err.c_str());
+            g_presetSwitchOrgan = 0;
             StopOrganRequest(organ);
             UpdateAllHwDisplays();
         }
@@ -4283,6 +4420,7 @@ static void HandlePipeMessage(const std::string& msg)
         }
         if (loaded > 0 && previousLoaded <= 0)
         {
+            g_presetSwitchOrgan = 0;
             {
                 std::lock_guard<std::mutex> pl(g_presetPanelMutex);
                 g_panelOrganIndex = 0;
@@ -5144,7 +5282,7 @@ static void HandleSdEvent(const std::string& json)
         if (displayIndex >= 0 && displayIndex <= 2 && ticks != 0 && HwSubActive(HW_MODE_EQ))
         {
             // EQ: rotation moves across the 8 sliders, or changes the selected
-            // one in edit mode (0.5 dB per tick).
+            // one in edit mode (0.1 dB per tick).
             int ei = displayIndex, band;
             bool edit;
             float db = 0.0f;
@@ -5162,8 +5300,8 @@ static void HandleSdEvent(const std::string& json)
                 }
                 else
                 {
-                    db = (g_eq[ei].known[band] ? g_eq[ei].db[band] : 0.0f) + ticks * 0.5f;
-                    db = roundf(db * 2.0f) / 2.0f;
+                    db = (g_eq[ei].known[band] ? g_eq[ei].db[band] : 0.0f) + ticks * 0.1f;
+                    db = roundf(db * 10.0f) / 10.0f;
                     if (db < kEqMinDb) db = kEqMinDb;
                     if (db > kEqMaxDb) db = kEqMaxDb;
                 }
@@ -5171,6 +5309,17 @@ static void HandleSdEvent(const std::string& json)
             if (edit)
                 SetEqBand(ei, band, db);
             UpdateAllHwDisplays();
+        }
+        if (displayIndex >= 0 && displayIndex <= 4 && ticks != 0 && HwSubActive(HW_MODE_PRESET))
+        {
+            // Browse the presets; turning while pressed cancels the pending hold.
+            if (g_presetDialDown.load())
+            {
+                ++g_presetPressGen;
+                g_presetHoldFired = true;
+            }
+            if (BindPresetPageToLoadedOrgan() > 0)
+                MovePresetSelection(ticks);
         }
         if (displayIndex == 5 && ticks != 0)
         {
@@ -5181,6 +5330,17 @@ static void HandleSdEvent(const std::string& json)
             {
                 std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
                 for (bool& e : g_eqEdit) e = false;
+            }
+            ++g_presetPressGen;
+            g_presetDialDown = false;
+            if (HwSubActive(HW_MODE_PRESET) && BindPresetPageToLoadedOrgan() > 0)
+            {
+                // Enter the page on the preset in use.
+                std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+                g_presetSelPos = -1;
+                g_presetAnimFrom = -1.0;
+                if (g_presetPanelNoteError)
+                    g_presetPanelNote.clear();
             }
             Log("[SD] hwdisplay: %s sub-mode -> %s", MainModeName(main).c_str(), CurrentSubName().c_str());
             UpdateAllHwDisplays();
@@ -5194,8 +5354,6 @@ static void HandleSdEvent(const std::string& json)
             auto it = g_hwDisplayIndexByContext.find(context);
             if (it != g_hwDisplayIndexByContext.end()) displayIndex = it->second;
         }
-        if (displayIndex == 3)
-            ++g_eqResetGen; // released before the hold time: no whole-EQ reset
         if (displayIndex >= 0 && displayIndex <= 2 && HwSubActive(HW_MODE_EQ) && g_eqDialDownTick[displayIndex] != 0)
         {
             // Short press toggles between slider selection and value editing.
@@ -5214,6 +5372,13 @@ static void HandleSdEvent(const std::string& json)
                 Log("[SD] hwdisplay: %s %s", kEqTargets[ei], edit ? "EDIT" : "SELECT");
             }
             UpdateAllHwDisplays();
+        }
+        if (displayIndex >= 0 && displayIndex <= 4 && HwSubActive(HW_MODE_PRESET) && g_presetDialDown.exchange(false))
+        {
+            // Short press: back to the preset in use.
+            ++g_presetPressGen; // cancel pending hold timer
+            if (!g_presetHoldFired.exchange(false))
+                ResetPresetSelection();
         }
         if (displayIndex >= 2 && displayIndex <= 4 && HwSubActive(HW_MODE_AUDIO) && g_gainDialDownTick[displayIndex - 2] != 0)
         {
@@ -5250,22 +5415,33 @@ static void HandleSdEvent(const std::string& json)
         }
         if (displayIndex >= 0 && displayIndex <= 2 && HwSubActive(HW_MODE_EQ) && event == "dialDown")
         {
-            // Hold >= kDialHoldMs resets the selected band to 0 dB; dialUp before that toggles edit.
+            // Hold in edit mode (kDialHoldMs): selected band to 0 dB. Hold in select
+            // mode (kEqResetHoldMs): this whole EQ to 0 dB. dialUp before that toggles edit.
             int ei = displayIndex;
+            bool edit;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                edit = g_eqEdit[ei] && g_eqLast == ei;
+            }
             g_eqDialDownTick[ei] = GetTickCount64();
             g_eqHoldFired[ei] = false;
             unsigned gen = ++g_eqPressGen[ei];
-            std::thread([ei, gen]() {
-                Sleep(static_cast<DWORD>(kDialHoldMs));
+            std::thread([ei, gen, edit]() {
+                Sleep(static_cast<DWORD>(edit ? kDialHoldMs : kEqResetHoldMs));
                 if (g_eqPressGen[ei].load() != gen) return;
                 g_eqHoldFired[ei] = true;
-                int band;
+                if (edit)
                 {
-                    std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
-                    ActivateEqLocked(ei);
-                    band = g_eqSel[ei];
+                    int band;
+                    {
+                        std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                        ActivateEqLocked(ei);
+                        band = g_eqSel[ei];
+                    }
+                    SetEqBand(ei, band, 0.0f);
                 }
-                SetEqBand(ei, band, 0.0f);
+                else
+                    ResetWholeEq(ei);
                 UpdateAllHwDisplays();
             }).detach();
         }
@@ -5304,35 +5480,36 @@ static void HandleSdEvent(const std::string& json)
         }
         else if (displayIndex == 3 && HwSubActive(HW_MODE_EQ))
         {
-            // Detail display hold (dial held kEqResetHoldMs or long touch): every band
-            // and OUT of the EQ in use back to 0 dB. A short press does nothing.
-            auto resetAll = []() {
-                int ei;
-                {
-                    std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
-                    ei = g_eqLast;
-                    g_eqEdit[ei] = false;
-                }
-                for (int b = 0; b < kEqBands; ++b)
-                    SetEqBand(ei, b, 0.0f);
-                Log("[SD] hwdisplay: %s all bands reset to 0 dB", kEqTargets[ei]);
-                UpdateAllHwDisplays();
-            };
-            if (event == "dialDown")
+            // Detail display press or tap: open/close the plugin window of the EQ in use.
+            ToggleEqUi();
+            UpdateAllHwDisplays();
+        }
+        else if (displayIndex >= 0 && displayIndex <= 4 && HwSubActive(HW_MODE_PRESET) && event == "dialDown")
+        {
+            // Hold kPresetSwitchHoldMs: switch to the selected preset; dialUp before
+            // that returns the selection to the preset in use.
+            g_presetDialDown = true;
+            g_presetHoldFired = false;
+            unsigned gen = ++g_presetPressGen;
+            std::thread([gen]() {
+                Sleep(static_cast<DWORD>(kPresetSwitchHoldMs));
+                if (g_presetPressGen.load() != gen) return;
+                g_presetHoldFired = true;
+                SwitchLoadedOrganPreset();
+            }).detach();
+        }
+        else if (displayIndex >= 0 && displayIndex <= 4 && HwSubActive(HW_MODE_PRESET))
+        {
+            // Touch: tap left/right of the centre to step, long touch to switch.
+            std::string payload = JsonExtractObject(json, "payload");
+            size_t hp = payload.find("\"hold\"");
+            bool hold = hp != std::string::npos && payload.find("true", hp) == payload.find_first_not_of(" :", hp + 6);
+            if (BindPresetPageToLoadedOrgan() > 0)
             {
-                unsigned gen = ++g_eqResetGen;
-                std::thread([gen, resetAll]() {
-                    Sleep(static_cast<DWORD>(kEqResetHoldMs));
-                    if (g_eqResetGen.load() == gen)
-                        resetAll();
-                }).detach();
-            }
-            else
-            {
-                std::string payload = JsonExtractObject(json, "payload");
-                size_t hp = payload.find("\"hold\"");
-                if (hp != std::string::npos && payload.find("true", hp) == payload.find_first_not_of(" :", hp + 6))
-                    resetAll();
+                if (hold)
+                    SwitchLoadedOrganPreset();
+                else if (displayIndex != 3)
+                    MovePresetSelection(displayIndex < 3 ? -1 : 1);
             }
         }
         if (displayIndex >= 2 && displayIndex <= 4 && HwSubActive(HW_MODE_AUDIO) && event == "dialDown")

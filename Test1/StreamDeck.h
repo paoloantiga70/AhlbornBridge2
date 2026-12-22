@@ -32,6 +32,8 @@ void NotifyStreamDeckOrganState(int loadedIndex);
 void NotifyStreamDeckOrganUnloaded(bool resetSwitches = true);
 void NotifyStreamDeckSwitchState(int switchIndex, bool isOn);
 void NotifyStreamDeckSwitchesForOrgan(int loadedIndex);
+// Resends the preset list of an installed organ (e.g. after presets were renamed).
+void NotifyStreamDeckPresets(int installedIndex);
 void NotifyStreamDeckActiveSensingState(bool enabled);
 void NotifyStreamDeckAltiverbUiState(bool isOpen);
 

@@ -6409,17 +6409,19 @@ std::vector<RankAudioSettings> ReadRankAudioSettings(const std::wstring& configP
         std::wstring node = xml.substr(o + 3, oEnd - o - 3);
         pos = oEnd + 4;
 
-        UINT rank = 0, group = 0, format = 0, trunc = 0;
+        UINT rank = 0, group = 0, format = 0, trunc = 0, resn = 0;
         if (!TryGetTagValue(node, L"<utrnc>", L"</utrnc>", trunc))
             continue;   // routing-only node
         TryGetTagValue(node, L"<rank>", L"</rank>", rank);
         TryGetTagValue(node, L"<ugrp>", L"</ugrp>", group);
         TryGetTagValue(node, L"<uchfm>", L"</uchfm>", format);
+        TryGetTagValue(node, L"<uresn>", L"</uresn>", resn);
         RankAudioSettings r;
         r.rank = static_cast<int>(rank);
         r.group = static_cast<int>(group);
         r.channelFormat = static_cast<int>(format);
         r.truncation = static_cast<int>(trunc);
+        r.resolution = static_cast<int>(resn);
         result.push_back(r);
     }
     return result;
@@ -6441,6 +6443,15 @@ OrganAudioConfigSummary AnalyzeOrganAudioConfig(const std::wstring& uniqueOrganI
         ++s.truncationCounts[r.truncation];
         ++s.groupCounts[r.group];
         ++s.channelFormatCounts[r.channelFormat];
+        ++s.resolutionCounts[r.resolution];
+    }
+    if (s.found)
+    {
+        std::wstring xml = ReadFileToWString(s.configPath);
+        const std::wstring kMem = L"<Control_TotalMemUsageBytesWithCurrentSettings>";
+        size_t m = xml.find(kMem);
+        if (m != std::wstring::npos)
+            s.memoryBytes = _wtof(xml.c_str() + m + kMem.size());
     }
     return s;
 }
@@ -6494,6 +6505,184 @@ std::wstring FormatOrganAudioConfigSummary(const OrganAudioConfigSummary& summar
            (summary.IsTruncated() ? L"TRUNCATED" : L"ORIGINAL") + L" samples | truncation: " + trunc +
            L" | groups: " + counts(summary.groupCounts) +
            L" | uchfm: " + counts(summary.channelFormatCounts);
+}
+
+namespace
+{
+    // Value used by most ranks (0 when none).
+    int DominantValue(const std::map<int, int>& counts)
+    {
+        int best = 0, bestCount = 0;
+        for (const auto& [value, count] : counts)
+            if (count > bestCount) { best = value; bestCount = count; }
+        return best;
+    }
+
+    // Short truncation text for a preset name: "Original", "120ms", "Semi-dry 2.5s".
+    std::wstring ShortTruncationName(int truncation)
+    {
+        static const int kDryMs[] = { 120, 150, 180, 250, 350, 500, 750 };            // utrnc 2..8
+        static const wchar_t* const kSemiDry[] = { L"1", L"1.5", L"2", L"2.5", L"3",
+                                                   L"3.5", L"4", L"4.5", L"5" };       // utrnc 9..17
+        if (truncation <= 1)
+            return L"Original";
+        if (truncation <= 8)
+            return std::to_wstring(kDryMs[truncation - 2]) + L"ms";
+        if (truncation <= 17)
+            return std::wstring(L"Semi-dry ") + kSemiDry[truncation - 9] + L"s";
+        return L"Trunc " + std::to_wstring(truncation);
+    }
+
+    // Hauptwerk sample resolution choices (uresn 1..5).
+    std::wstring ResolutionName(int resolution)
+    {
+        static const int kBits[] = { 12, 14, 16, 20, 24 };
+        if (resolution >= 1 && resolution <= 5)
+            return std::to_wstring(kBits[resolution - 1]) + L" bit";
+        return L"Res " + std::to_wstring(resolution);
+    }
+
+    // "10). REAR SURROUND" -> "Rear": first word of an output name, capitalized.
+    std::wstring ShortOutputName(const std::wstring& name)
+    {
+        size_t start = name.find(L").");
+        start = (start == std::wstring::npos) ? 0 : start + 2;
+        while (start < name.size() && iswspace(name[start]))
+            ++start;
+        size_t end = start;
+        while (end < name.size() && !iswspace(name[end]))
+            ++end;
+        std::wstring word = name.substr(start, end - start);
+        for (size_t i = 0; i < word.size(); ++i)
+            word[i] = i == 0 ? towupper(word[i]) : towlower(word[i]);
+        return word;
+    }
+
+    struct PresetNameTraits
+    {
+        int number = 0;
+        int truncation = 0;
+        int resolution = 0;
+        std::set<int> groups;
+        double memoryBytes = 0.0;
+    };
+}
+
+int AutoNameCachePresets(const std::wstring& uniqueOrganId)
+{
+    if (MakeOrganCacheId(uniqueOrganId).empty())
+        return 0;
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+    PresetMetaMap all = ParseAllPresetMeta();
+    int cur = EnsureCurrentPreset(uniqueOrganId, all);
+    std::set<int> numbers = ScanPresetNumbersOnDisk(uniqueOrganId);
+    if (cur > 0)
+        numbers.insert(cur);
+
+    std::vector<PresetNameTraits> traits;
+    for (int n : numbers)
+    {
+        OrganAudioConfigSummary s = AnalyzeOrganAudioConfig(uniqueOrganId, n);
+        if (!s.found)
+            continue;
+        PresetNameTraits t;
+        t.number = n;
+        t.truncation = DominantValue(s.truncationCounts);
+        t.resolution = DominantValue(s.resolutionCounts);
+        for (const auto& [group, count] : s.groupCounts)
+            t.groups.insert(group);
+        t.memoryBytes = s.memoryBytes;
+        traits.push_back(t);
+    }
+    if (traits.empty())
+        return 0;
+
+    OrganPresetMeta& meta = all[NormalizeOrganKey(uniqueOrganId)];
+    auto isDefaultName = [&](int n) {
+        auto it = meta.presets.find(n);
+        return it == meta.presets.end() || it->second.name.empty() || it->second.name == DefaultPresetName(n);
+    };
+    bool anyDefault = false;
+    for (const auto& t : traits)
+        anyDefault = anyDefault || isDefaultName(t.number);
+    if (!anyDefault)
+        return 0;
+
+    // Perspective of an audio group: the physical outputs it plays through.
+    std::map<int, std::vector<std::wstring>> groupNames;
+    for (const auto& [id, g] : ReadAudioGroupOutputs())
+    {
+        for (const auto& o : g.outputs)
+        {
+            std::wstring w = ShortOutputName(o.name);
+            if (!w.empty())
+                groupNames[id].push_back(w);
+        }
+        if (groupNames[id].empty() && !g.name.empty())
+            groupNames[id].push_back(ShortOutputName(g.name));
+    }
+
+    std::map<int, std::wstring> names;
+    std::map<int, std::vector<std::wstring>> details;
+    for (const auto& t : traits)
+    {
+        names[t.number] = ShortTruncationName(t.truncation);
+        std::vector<std::wstring> words;
+        for (int g : t.groups)
+        {
+            auto gi = groupNames.find(g);
+            std::vector<std::wstring> fallback{ L"Group " + std::to_wstring(g) };
+            for (const auto& w : (gi != groupNames.end() && !gi->second.empty()) ? gi->second : fallback)
+                if (std::find(words.begin(), words.end(), w) == words.end())
+                    words.push_back(w);
+        }
+        std::wstring persp;
+        for (const auto& w : words)
+            persp += (persp.empty() ? L"" : L"+") + w;
+        if (!persp.empty())
+            details[t.number].push_back(persp);
+        if (t.resolution > 0)
+            details[t.number].push_back(ResolutionName(t.resolution));
+    }
+    auto fullName = [&](int n) {
+        std::wstring s = names[n], d;
+        for (const auto& part : details[n])
+            d += (d.empty() ? L"" : L", ") + part;
+        return d.empty() ? s : s + L" (" + d + L")";
+    };
+    // Presets still named alike are told apart by their memory usage.
+    std::map<int, std::wstring> finalNames;
+    for (const auto& t : traits)
+    {
+        bool duplicate = false;
+        for (const auto& o : traits)
+            duplicate = duplicate || (o.number != t.number && fullName(o.number) == fullName(t.number));
+        finalNames[t.number] = fullName(t.number);
+        if (duplicate && t.memoryBytes > 0.0)
+        {
+            wchar_t mem[32] = {};
+            swprintf_s(mem, L"%.1f GB", t.memoryBytes / (1024.0 * 1024.0 * 1024.0));
+            details[t.number].push_back(mem);
+            finalNames[t.number] = fullName(t.number);
+            details[t.number].pop_back();
+        }
+    }
+
+    int renamed = 0;
+    for (const auto& t : traits)
+    {
+        if (!isDefaultName(t.number))
+            continue;
+        CachePresetMeta& m = meta.presets[t.number];
+        m.name = finalNames[t.number];
+        if (m.date.empty())
+            m.date = CachePresetTimestampString();
+        printf("[CachePreset] Organ %S: Preset%02d auto-named '%S'.\n", uniqueOrganId.c_str(), t.number, m.name.c_str());
+        ++renamed;
+    }
+    if (renamed > 0)
+        SerializeAndPersistPresetMeta(all);
+    return renamed;
 }
 
 std::map<int, AudioGroupOutputs> ReadAudioGroupOutputs()

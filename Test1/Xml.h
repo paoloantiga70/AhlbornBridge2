@@ -169,6 +169,7 @@ struct RankAudioSettings
     int group = 0;           // <ugrp>  audio output group
     int channelFormat = 0;   // <uchfm> mono/stereo mode
     int truncation = 0;      // <utrnc> truncated samples (1 = normal, full release samples)
+    int resolution = 0;      // <uresn> sample resolution code (3 = 16-bit, 5 = 24-bit)
 };
 
 struct OrganAudioConfigSummary
@@ -179,6 +180,8 @@ struct OrganAudioConfigSummary
     std::map<int, int> truncationCounts;   // utrnc -> number of ranks
     std::map<int, int> groupCounts;        // ugrp  -> number of ranks
     std::map<int, int> channelFormatCounts;// uchfm -> number of ranks
+    std::map<int, int> resolutionCounts;   // uresn -> number of ranks
+    double memoryBytes = 0.0;              // <Control_TotalMemUsageBytesWithCurrentSettings>
 
     // At least one rank uses truncated (simulated dry / semi-dry) samples.
     bool IsTruncated() const;
@@ -195,6 +198,10 @@ OrganAudioConfigSummary AnalyzeOrganAudioConfig(const std::wstring& uniqueOrganI
 std::wstring TruncationModeLabel(int truncation);
 // One-line description, e.g. "31 ranks; truncation: 2 - Simulated dry, ... x31; groups: 1 x31; uchfm: 2 x31".
 std::wstring FormatOrganAudioConfigSummary(const OrganAudioConfigSummary& summary);
+// Names the organ's presets that still have the default "Preset NN" name after
+// their rank options, e.g. "Original (Front+Rear, 16 bit)" (memory usage is
+// added when two names match). Returns the number of presets renamed.
+int AutoNameCachePresets(const std::wstring& uniqueOrganId);
 
 // Hauptwerk audio groups and outputs (general settings Config.Config_Hauptwerk_xml):
 // AudioOutputSystem <id> = rank <ugrp>, named <nam>; the AudioOutputUnit entry with

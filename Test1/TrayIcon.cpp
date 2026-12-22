@@ -3050,6 +3050,7 @@ void ShowTrayMenu(HWND hWnd, POINT pt)
             IsBiduleWindowVisible() ? L"Bidule: Hide" : L"Bidule: Show");
         AppendMenuW(hMenu, MF_STRING, ID_TRAY_BIDULE_OSC_TEST, L"Bidule: OSC Test /open");
     }
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_QUICK_GUIDE, L"Quick Guide");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_UPDATE, L"Check for Updates");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_TOGGLE_CONSOLE,
         showConsole ? L"Hide debug console" : L"Show debug console");
@@ -3147,6 +3148,20 @@ LRESULT CALLBACK TrayIconWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
 		case ID_TRAY_UPDATE:
 			CheckForUpdateInteractive(hWnd);
 			return 0;
+		case ID_TRAY_QUICK_GUIDE:
+		{
+			wchar_t exePath[MAX_PATH] = {};
+			GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+			std::wstring guide(exePath);
+			size_t slash = guide.find_last_of(L"\\/");
+			guide = (slash == std::wstring::npos ? std::wstring() : guide.substr(0, slash + 1)) + L"QuickGuide.html";
+			if (GetFileAttributesW(guide.c_str()) == INVALID_FILE_ATTRIBUTES ||
+				reinterpret_cast<INT_PTR>(ShellExecuteW(hWnd, L"open", guide.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+			{
+				MessageBoxW(hWnd, (L"Quick guide not found:\n" + guide).c_str(), L"AhlbornBridge2", MB_OK | MB_ICONWARNING);
+			}
+			return 0;
+		}
 		case ID_TRAY_TOGGLE_CONSOLE:
 		{
 			bool showConsole = true;

@@ -544,6 +544,12 @@ static std::string BuildPresetsJson(int installedIndex)
     return json;
 }
 
+void NotifyStreamDeckPresets(int installedIndex)
+{
+    if (installedIndex > 0)
+        PipeSend(BuildPresetsJson(installedIndex));
+}
+
 // Stream Deck organ/preset panel: activates the preset (unloading the organ first
 // when it is the one loaded) and then loads the organ.
 static std::atomic<bool> g_presetLoadBusy{ false };

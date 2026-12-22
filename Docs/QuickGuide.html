@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<title>AhlbornBridge2 – Guida rapida</title>
+<style>
+  :root { --accent:#c0392b; --ink:#1e2329; --muted:#5b636e; --line:#d9dde2; --bg:#f6f7f9; }
+  body { font-family: "Segoe UI", Arial, sans-serif; color: var(--ink); background: var(--bg); margin: 0; line-height: 1.5; }
+  main { max-width: 900px; margin: 0 auto; background: #fff; padding: 32px 44px 48px; box-shadow: 0 0 12px rgba(0,0,0,.08); }
+  h1 { margin: 0 0 4px; font-size: 28px; }
+  h1 + p { margin-top: 0; color: var(--muted); }
+  h2 { margin-top: 36px; padding-bottom: 4px; border-bottom: 2px solid var(--accent); font-size: 21px; }
+  h3 { margin: 22px 0 6px; font-size: 16px; }
+  table { border-collapse: collapse; width: 100%; margin: 8px 0 14px; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 6px 9px; text-align: left; vertical-align: top; }
+  th { background: #eef0f3; }
+  td:first-child { white-space: nowrap; font-weight: 600; }
+  kbd { border: 1px solid #b9bec5; border-bottom-width: 2px; border-radius: 3px; padding: 0 4px; font-size: 12px; background: #fafafa; }
+  .note { border-left: 4px solid #e0a800; background: #fff8e1; padding: 8px 12px; margin: 12px 0; font-size: 14px; }
+  .toc { columns: 2; font-size: 14px; }
+  .dot { display: inline-block; width: 11px; height: 11px; border-radius: 50%; vertical-align: middle; margin-right: 6px; }
+  .ring { box-shadow: 0 0 0 2px #e53935; }
+  ol li, ul li { margin-bottom: 3px; }
+  @media print { body { background: #fff; } main { box-shadow: none; padding: 0; } h2 { page-break-after: avoid; } table { page-break-inside: avoid; } }
+</style>
+</head>
+<body>
+<main>
+
+<h1>AhlbornBridge2 – Guida rapida</h1>
+<p>Applicazione AhlbornBridge2 e plugin Stream Deck</p>
+
+<div class="toc">
+<ol>
+  <li><a href="#cosa">Cos'è AhlbornBridge2</a></li>
+  <li><a href="#installazione">Installazione e primo avvio</a></li>
+  <li><a href="#uso">Uso quotidiano</a></li>
+  <li><a href="#tray">Icona nella barra di sistema</a></li>
+  <li><a href="#settings">Finestra Settings</a></li>
+  <li><a href="#midi">Assegnazione dispositivi MIDI</a></li>
+  <li><a href="#sd">Stream Deck: profili e stati</a></li>
+  <li><a href="#tasti">Stream Deck: i tasti</a></li>
+  <li><a href="#dial-standby">Stream Deck + XL: manopole senza organo</a></li>
+  <li><a href="#dial-organo">Stream Deck + XL: manopole con organo caricato</a></li>
+  <li><a href="#eq">Pagina EQ</a></li>
+  <li><a href="#preset">Pagina PRESET</a></li>
+  <li><a href="#aggiornamenti">Aggiornamenti</a></li>
+  <li><a href="#problemi">Problemi comuni</a></li>
+</ol>
+</div>
+
+<h2 id="cosa">1. Cos'è AhlbornBridge2</h2>
+<p>AhlbornBridge2 collega la consolle <b>Ahlborn SL 250</b> a <b>Hauptwerk</b> e a <b>Plogue Bidule</b>
+(elaborazione audio: riverberi Altiverb, guadagni ed equalizzatori per i canali FRONT, SIDE e REAR).
+Il <b>plugin Stream Deck</b> permette di caricare gli organi, scegliere i preset, comandare i registri,
+le chiese (riverberi) e i livelli audio direttamente dallo Stream Deck.</p>
+<p>L'applicazione lavora in background: è visibile solo come icona nella barra di sistema, vicino all'orologio di Windows.</p>
+
+<h2 id="installazione">2. Installazione e primo avvio</h2>
+<h3>Requisiti</h3>
+<ul>
+  <li>Hauptwerk installato.</li>
+  <li>Plogue Bidule (viene rilevato automaticamente; se non viene trovato, si può indicare il percorso nella scheda <b>Bidule</b> di Settings).</li>
+  <li>Applicazione Elgato Stream Deck, se si usa lo Stream Deck (consigliato: Stream Deck + XL).</li>
+</ul>
+<h3>Installazione</h3>
+<ol>
+  <li>Eseguire <b>AhlbornBridge2_Setup.exe</b>. Durante l'installazione si può scegliere di creare l'icona sul Desktop e di avviare AhlbornBridge2 con Windows.</li>
+  <li>Eseguire l'installer del plugin Stream Deck (<b>AhlbornBridgeSD</b>). Lo Stream Deck si riavvia da solo.</li>
+</ol>
+<h3>Primo avvio</h3>
+<ol>
+  <li>Parte la procedura guidata di rilevamento MIDI: seguire le istruzioni per far riconoscere la consolle.</li>
+  <li>Si apre la finestra <b>Settings</b> per completare la configurazione (organi, Hauptwerk, Bidule, Stream Deck).</li>
+  <li>Se lo Stream Deck è presente, i profili AhlbornBridge vengono installati automaticamente.</li>
+</ol>
+
+<h2 id="uso">3. Uso quotidiano</h2>
+<ol>
+  <li>Avviare AhlbornBridge2 (oppure lasciarlo partire con Windows).</li>
+  <li>Accendere la consolle: AhlbornBridge2 la rileva, avvia Hauptwerk e prepara Bidule.</li>
+  <li>Scegliere l'organo e il preset con le manopole dello Stream Deck e caricarlo premendo una manopola (vedi <a href="#dial-standby">sezione 9</a>).</li>
+  <li>Suonare. Registri, chiese e livelli si comandano dallo Stream Deck.</li>
+  <li>Per scaricare l'organo, tenere premuto il suo tasto sullo Stream Deck per 1 secondo.
+      Le impostazioni audio dell'organo (profilo Bidule, guadagni, EQ) vengono salvate automaticamente e ripristinate al caricamento successivo.</li>
+</ol>
+
+<h2 id="tray">4. Icona nella barra di sistema</h2>
+<p><b>Clic</b> o <b>doppio clic</b> sull'icona: avvia Hauptwerk o lo porta in primo piano.
+Durante l'avvio di Hauptwerk e il caricamento dell'organo l'icona si anima. <b>Clic destro</b> apre il menu:</p>
+<table>
+  <tr><th>Voce</th><th>Funzione</th></tr>
+  <tr><td>Settings</td><td>Apre la finestra delle impostazioni.</td></tr>
+  <tr><td>Settings: Hauptwerk</td><td>Apre direttamente la scheda Hauptwerk.</td></tr>
+  <tr><td>Assign MIDI devices…</td><td>Assegnazione dei dispositivi MIDI di ingresso e uscita (<a href="#midi">sezione 6</a>).</td></tr>
+  <tr><td>Active Sensing sender</td><td>Attiva/disattiva la simulazione dell'accensione della consolle.</td></tr>
+  <tr><td>Bidule: Show/Hide</td><td>Mostra o nasconde la finestra di Bidule (visibile solo se Bidule è in esecuzione).</td></tr>
+  <tr><td>Quick Guide</td><td>Apre questa guida.</td></tr>
+  <tr><td>Check for Updates</td><td>Controlla se esiste una nuova versione dell'applicazione.</td></tr>
+  <tr><td>Show/Hide debug console</td><td>Mostra o nasconde la finestra di diagnostica.</td></tr>
+  <tr><td>Exit</td><td>Chiude AhlbornBridge2.</td></tr>
+</table>
+<h3>Scorciatoie da tastiera</h3>
+<table>
+  <tr><th>Tasti</th><th>Funzione</th></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F11</kbd></td><td>Attiva/disattiva Active Sensing.</td></tr>
+  <tr><td><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F12</kbd></td><td>Pulisce la console di diagnostica.</td></tr>
+</table>
+
+<h2 id="settings">5. Finestra Settings</h2>
+<table>
+  <tr><th>Scheda</th><th>Contenuto</th></tr>
+  <tr><td>MIDI</td><td>Dispositivi MIDI, Active Sensing, instradamento del bridge.</td></tr>
+  <tr><td>Main</td><td>Preferenze generali e comportamento delle finestre.</td></tr>
+  <tr><td>Organ Info</td><td>Organi installati, scheda audio, assegnazione dei registri, preset di cache (<b>Cache Presets…</b>), profili Bidule e opzioni di caricamento.</td></tr>
+  <tr><td>Hauptwerk</td><td>Integrazione e configurazione di Hauptwerk.</td></tr>
+  <tr><td>Bidule</td><td>Percorso di Bidule, chiusura automatica allo scarico dell'organo, comandi e porte OSC.</td></tr>
+  <tr><td>Stream Deck</td><td>Creazione dei profili, aggiornamento del plugin.</td></tr>
+  <tr><td>Process Mgr</td><td>Servizio di priorità dei processi: stato, avvio/arresto, installazione.</td></tr>
+  <tr><td>Console MIDI</td><td>Monitor dei messaggi MIDI della consolle.</td></tr>
+  <tr><td>About</td><td>Versione e informazioni sul progetto.</td></tr>
+</table>
+
+<h2 id="midi">6. Assegnazione dispositivi MIDI</h2>
+<ul>
+  <li>La finestra mostra due coppie di elenchi: <b>Inputs</b> e <b>Outputs</b>, ognuna con i dispositivi disponibili e quelli assegnati.</li>
+  <li>Trascinare (drag &amp; drop) un dispositivo nell'elenco degli assegnati per usarlo; trascinarlo all'interno dell'elenco per cambiarne l'ordine; riportarlo negli elenchi disponibili per rimuoverlo.</li>
+  <li>I LED di attività segnalano il traffico MIDI di ogni dispositivo.</li>
+  <li>Le modifiche alle uscite di Hauptwerk richiedono che <b>Hauptwerk sia chiuso</b>.</li>
+  <li>Le assegnazioni vengono salvate e tutti i dispositivi assegnati vengono aperti all'avvio.</li>
+</ul>
+
+<h2 id="sd">7. Stream Deck: profili e stati</h2>
+<p>Il plugin cambia profilo automaticamente:</p>
+<table>
+  <tr><th>Profilo</th><th>Quando</th></tr>
+  <tr><td>AhlbornBridge / AhlbornBridge XL</td><td>Nessun organo caricato: scelta dell'organo e del preset, stato del sistema.</td></tr>
+  <tr><td>OrganLoaded / OrganLoaded XL</td><td>Organo caricato: registri, chiese, livelli audio, manopole Hauptwerk/DSP/EQ.</td></tr>
+</table>
+<p>Le versioni <b>XL</b> vengono usate automaticamente sullo Stream Deck + XL.</p>
+<h3>Indicatore di stato</h3>
+<table>
+  <tr><th>Colore</th><th>Significato</th></tr>
+  <tr><td><span class="dot" style="background:#e53935"></span>Rosso – OFFLINE</td><td>Il plugin non è collegato ad AhlbornBridge2 (applicazione chiusa).</td></tr>
+  <tr><td><span class="dot" style="background:#9e9e9e"></span>Grigio</td><td>Collegato, Hauptwerk non in esecuzione.</td></tr>
+  <tr><td><span class="dot" style="background:#fbc02d"></span>Giallo – READY</td><td>Hauptwerk in esecuzione, nessun organo caricato.</td></tr>
+  <tr><td><span class="dot" style="background:#43a047"></span>Verde</td><td>Organo caricato.</td></tr>
+  <tr><td><span class="dot ring" style="background:#9e9e9e"></span>Bordo rosso</td><td>La consolle è collegata (si aggiunge ai colori precedenti).</td></tr>
+</table>
+
+<h2 id="tasti">8. Stream Deck: i tasti</h2>
+<table>
+  <tr><th>Tasto</th><th>Pressione breve</th><th>Pressione lunga</th></tr>
+  <tr><td>Organo (non caricato)</td><td>Seleziona l'organo per il pannello delle manopole. Il caricamento si fa dalla manopola.</td><td>–</td></tr>
+  <tr><td>Organo (in caricamento)</td><td>–</td><td>0,6 s: annulla il caricamento.</td></tr>
+  <tr><td>Organo (caricato)</td><td>Mostra/nasconde la finestra di Altiverb. Se è acceso l'indicatore rosso di saturazione, la prima pressione lo azzera soltanto.</td><td>1 s: scarica l'organo (il riempimento del tasto indica l'avanzamento).</td></tr>
+  <tr><td>Registro (switch)</td><td>Inverte lo stato ON/OFF del registro. L'etichetta indica la tastiera: <b>PEDALE</b>, <b>MANUALE I</b>, <b>MANUALE II</b>. Non funziona senza organo caricato.</td><td>–</td></tr>
+  <tr><td>Livello FRONT / SIDE / REAR</td><td>Azzera il picco memorizzato e porta le manopole sulla pagina DSP di quel canale.</td><td>0,6 s: apre/chiude la finestra del plugin DSP.</td></tr>
+  <tr><td>Livello principale</td><td>Azzera il picco e riporta le manopole sulle pagine Hauptwerk.</td><td>–</td></tr>
+  <tr><td>Chiesa (IR)</td><td>Seleziona il riverbero della chiesa per FRONT, SIDE e REAR. La chiesa attiva è evidenziata.</td><td>–</td></tr>
+  <tr><td>Console Power</td><td>Accende (Active Sensing ON).</td><td>1 s: spegne (Active Sensing OFF).</td></tr>
+</table>
+<div class="note"><b>DSP in Bypass:</b> quando i tre DSP sono in bypass in Bidule, i tasti FRONT/SIDE/REAR mostrano <b>BYPASS</b>
+e non reagiscono, i tasti delle chiese sono spenti e non fanno nulla, e le manopole tornano alle pagine Hauptwerk.</div>
+
+<h2 id="dial-standby">9. Stream Deck + XL: manopole senza organo caricato</h2>
+<p>Le manopole sono numerate da <b>1</b> a <b>6</b> da sinistra a destra. Con Hauptwerk pronto e nessun organo caricato,
+i display mostrano il pannello organo/preset: organo (display 1–2), preset precedente, selezionato e successivo (display 3–5), posizione (display 6).</p>
+<table>
+  <tr><th>Azione</th><th>Effetto</th></tr>
+  <tr><td>Ruotare una manopola</td><td>Scorre i preset dell'organo selezionato.</td></tr>
+  <tr><td>Premere le manopole 1–5</td><td>Carica l'organo con il preset selezionato.</td></tr>
+  <tr><td>Toccare il display 3 / 5</td><td>Preset precedente / successivo.</td></tr>
+  <tr><td>Toccare i display 1–2</td><td>Torna al preset corrente dell'organo.</td></tr>
+  <tr><td>Premere la manopola 6</td><td>Mostra/nasconde la finestra di Hauptwerk.</td></tr>
+  <tr><td>Tasto di un organo</td><td>Sceglie un altro organo per il pannello (predefinito: l'ultimo caricato).</td></tr>
+</table>
+<p>Quando Hauptwerk non è in esecuzione i display mostrano lo stato del sistema (Stream Deck, consolle, Hauptwerk).
+In questo stato, premere o toccare le manopole 5–6 cambia la modalità di avvio di Hauptwerk (nascosto/visibile).</p>
+
+<h2 id="dial-organo">10. Stream Deck + XL: manopole con organo caricato</h2>
+<p>La <b>manopola 6</b> cambia pagina ruotandola; il suo display mostra l'organo, il preset e la pagina attiva.</p>
+<ul>
+  <li>Pagine Hauptwerk: <b>AUDIO</b> → <b>PITCH</b> → <b>PLAYER</b> → <b>EQ</b> → <b>PRESET</b>.</li>
+  <li>Pagine DSP (dopo aver premuto il tasto FRONT, SIDE o REAR): <b>AUDIO</b> → <b>REVERB</b> → <b>EQ</b>.</li>
+</ul>
+<h3>Pagina Hauptwerk AUDIO</h3>
+<table>
+  <tr><th>Manopola</th><th>Rotazione</th><th>Pressione / tocco</th></tr>
+  <tr><td>1 – Master volume</td><td>Volume generale di Hauptwerk (0–100).</td><td>Riporta il volume a 100.</td></tr>
+  <tr><td>2 – Master dB</td><td>Regola il livello in dB di Hauptwerk.</td><td>Riporta il livello a 0 dB.</td></tr>
+  <tr><td>3–5 – FRONT / SIDE / REAR</td><td>Guadagno del canale da −30 a +30 dB (0,5 dB a scatto, 2 dB ruotando velocemente).</td><td>Pressione breve o tocco: 0 dB. Pressione lunga (0,5 s): MUTE on/off.</td></tr>
+</table>
+<h3>Pagine DSP (FRONT / SIDE / REAR)</h3>
+<table>
+  <tr><th>Pagina</th><th>Manopola 1 – rotazione</th><th>Manopola 1 – pressione</th></tr>
+  <tr><td>AUDIO</td><td>Master IN Level del DSP (1 dB a scatto vicino a 0 dB).</td><td>Riporta a 0 dB.</td></tr>
+  <tr><td>REVERB</td><td>Tempo di riverbero, da 1 a 150 %.</td><td>Riporta a 100 %.</td></tr>
+</table>
+<p>Le pagine PITCH e PLAYER sono in preparazione.</p>
+
+<h2 id="eq">11. Pagina EQ</h2>
+<p>Tre equalizzatori grafici, uno per display: <b>FRONT</b> (display 1, verde), <b>SIDE</b> (display 2, viola), <b>REAR</b> (display 3, arancio).
+Ognuno ha 7 bande (64, 150, 350 Hz, 1, 2, 6, 12 kHz) più <b>OUT</b>, con regolazione da −12 a +12 dB.
+L'EQ in uso ha il titolo evidenziato e il cursore selezionato incorniciato; il display 4 mostra in grande la banda selezionata, il display 5 un promemoria dei comandi.</p>
+<table>
+  <tr><th>Azione (manopole 1–3)</th><th>Effetto</th></tr>
+  <tr><td>Ruotare</td><td>Sposta la selezione sui cursori; in modalità EDIT cambia il valore (0,1 dB a scatto).</td></tr>
+  <tr><td>Premere</td><td>Entra/esce dalla modalità EDIT (cornice e valore gialli).</td></tr>
+  <tr><td>Tenere premuto (1 s), fuori da EDIT</td><td>Riporta <b>tutte</b> le bande di quell'EQ a 0 dB.</td></tr>
+  <tr><td>Tenere premuto (0,5 s), in EDIT</td><td>Riporta la banda selezionata a 0 dB.</td></tr>
+  <tr><td>Toccare un cursore</td><td>Lo seleziona ed entra in EDIT; toccarlo di nuovo esce da EDIT.</td></tr>
+  <tr><td>Tocco lungo su un cursore</td><td>Riporta quel cursore a 0 dB.</td></tr>
+  <tr><td>Manopola 4: pressione<br>o tocco sul display 4</td><td>Apre/chiude la finestra del plugin dell'EQ in uso.</td></tr>
+</table>
+<p>Le impostazioni EQ vengono memorizzate per ogni organo e preset, insieme ai guadagni.</p>
+
+<h2 id="preset">12. Pagina PRESET</h2>
+<p>Permette di cambiare il preset dell'organo caricato senza scaricarlo a mano.
+I display 1–2 mostrano l'organo, la posizione (es. PRESET 3 / 12) e i suggerimenti; i display 3–5 il preset precedente, quello selezionato (al centro) e il successivo.
+Il preset in uso è indicato con <b>IN USE</b> in verde; un preset diverso selezionato appare in giallo con <b>HOLD TO SWITCH</b>.</p>
+<table>
+  <tr><th>Azione (manopole 1–5)</th><th>Effetto</th></tr>
+  <tr><td>Ruotare</td><td>Scorre i preset.</td></tr>
+  <tr><td>Tenere premuto (1 s)</td><td>Passa al preset selezionato.</td></tr>
+  <tr><td>Premere brevemente</td><td>Torna al preset in uso.</td></tr>
+  <tr><td>Toccare i display 1–3 / 5</td><td>Preset precedente / successivo.</td></tr>
+  <tr><td>Tocco lungo</td><td>Passa al preset selezionato.</td></tr>
+</table>
+<p>Il cambio di preset richiede a Hauptwerk di scaricare e ricaricare l'organo: per qualche istante non c'è suono e lo Stream Deck mostra il profilo di caricamento,
+poi torna automaticamente alla pagina PRESET. Guadagni ed EQ dell'organo vengono salvati e ripristinati per ogni preset.
+Se non si conferma, dopo 10 secondi la selezione torna al preset in uso.</p>
+<p>Quando l'organo viene caricato, i preset ancora chiamati "Preset NN" (anche il primo, creato con la prima configurazione) ricevono un nome automatico
+ricavato dalle opzioni dei rank scelte in Hauptwerk: troncamento (<b>Original</b>, <b>120ms</b>, <b>Semi-dry 2s</b>…),
+prospettive caricate (es. <b>Front+Rear</b>) e risoluzione (es. <b>24 bit</b>);
+esempio: <i>Original (Front+Rear, 16 bit)</i>. I nomi inseriti a mano non vengono mai sovrascritti.</p>
+
+<h2 id="aggiornamenti">13. Aggiornamenti</h2>
+<ul>
+  <li>All'avvio AhlbornBridge2 controlla se esiste una nuova versione dell'applicazione e poi del plugin Stream Deck.
+      Se c'è un aggiornamento viene chiesta conferma prima di installarlo; le due richieste non compaiono mai insieme.</li>
+  <li>Il controllo si può fare anche a mano: <b>Check for Updates</b> nel menu dell'icona (applicazione) e la scheda <b>Stream Deck</b> di Settings (plugin).</li>
+  <li>Durante l'aggiornamento AhlbornBridge2 si chiude e lo Stream Deck si riavvia: evitare di aggiornare durante l'esecuzione.</li>
+</ul>
+
+<h2 id="problemi">14. Problemi comuni</h2>
+<table>
+  <tr><th>Sintomo</th><th>Cosa fare</th></tr>
+  <tr><td>Tasti Stream Deck vuoti, indicatore rosso (OFFLINE)</td><td>AhlbornBridge2 non è in esecuzione: avviarlo.</td></tr>
+  <tr><td>La consolle non viene riconosciuta</td><td>Controllare <b>Assign MIDI devices…</b>: la consolle deve essere tra gli ingressi assegnati.</td></tr>
+  <tr><td>Non si riesce a cambiare le uscite MIDI di Hauptwerk</td><td>Chiudere Hauptwerk e ripetere l'assegnazione.</td></tr>
+  <tr><td>I tasti chiesa e FRONT/SIDE/REAR non reagiscono</td><td>I DSP sono in bypass in Bidule (i tasti mostrano BYPASS).</td></tr>
+  <tr><td>I cursori EQ appaiono sbiaditi</td><td>Il valore non è ancora stato ricevuto da Bidule: si aggiorna alla prima regolazione.</td></tr>
+  <tr><td>I registri non cambiano dallo Stream Deck</td><td>Funzionano solo con un organo caricato.</td></tr>
+</table>
+
+</main>
+</body>
+</html>
