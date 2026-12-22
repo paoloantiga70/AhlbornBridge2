@@ -21,7 +21,8 @@ bool DownloadAndInstallUpdate(const std::wstring& downloadUrl,
 // Interactive flow: check → prompt user → download & install → exit app.
 // Shows message boxes to communicate progress/results.
 // Pass silent=true to suppress the "already up to date" message (e.g. on startup).
-void CheckForUpdateInteractive(HWND hParent, bool silent = false);
+// Returns true when the installer was launched and the app is closing.
+bool CheckForUpdateInteractive(HWND hParent, bool silent = false);
 
 // Interactive flow for the Stream Deck plugin update.
 void CheckForPluginUpdateInteractive(HWND hParent, bool silent = false);

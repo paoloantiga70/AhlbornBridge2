@@ -371,7 +371,7 @@ bool DownloadAndInstallUpdate(const std::wstring& downloadUrl,
     return true;
 }
 
-void CheckForUpdateInteractive(HWND hParent, bool silent)
+bool CheckForUpdateInteractive(HWND hParent, bool silent)
 {
     std::wstring newVersion;
     std::wstring downloadUrl;
@@ -385,7 +385,7 @@ void CheckForUpdateInteractive(HWND hParent, bool silent)
                          L"AhlbornBridge Update",
                          MB_OK | MB_ICONINFORMATION);
         }
-        return;
+        return false;
     }
 
     std::wstring msg = L"A new version of AhlbornBridge is available: v" + newVersion +
@@ -397,20 +397,19 @@ void CheckForUpdateInteractive(HWND hParent, bool silent)
                               L"AhlbornBridge Update",
                               MB_YESNO | MB_ICONQUESTION);
     if (result != IDYES)
-        return;
+        return false;
 
     if (DownloadAndInstallUpdate(downloadUrl))
     {
         // Signal the app to exit so the installer can replace the executable.
         PostMessage(hParent, WM_CLOSE, 0, 0);
+        return true;
     }
-    else
-    {
-        MessageBoxW(hParent,
-                     L"Failed to download the update.\nPlease try again later or download manually from GitHub.",
-                     L"AhlbornBridge Update",
-                     MB_OK | MB_ICONERROR);
-    }
+    MessageBoxW(hParent,
+                 L"Failed to download the update.\nPlease try again later or download manually from GitHub.",
+                 L"AhlbornBridge Update",
+                 MB_OK | MB_ICONERROR);
+    return false;
 }
 
 // ---------------------------------------------------------------------------

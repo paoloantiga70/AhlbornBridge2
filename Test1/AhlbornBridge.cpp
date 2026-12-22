@@ -310,7 +310,8 @@ if (FAILED(hr))
 							break;
 						printf("AutoUpdate: rete non disponibile, tentativo %d/%d...\n", i + 1, kMaxRetries);
 					}
-					CheckForUpdateInteractive(reinterpret_cast<HWND>(param), true);
+					if (!CheckForUpdateInteractive(reinterpret_cast<HWND>(param), true))
+						CheckForPluginUpdateInteractive(reinterpret_cast<HWND>(param), true);
 					return 0;
 				}, hWnd, 0, nullptr);
 				if (hUpdateThread) CloseHandle(hUpdateThread);
