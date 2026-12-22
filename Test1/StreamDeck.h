@@ -39,6 +39,8 @@ void NotifyStreamDeckAltiverbUiState(bool isOpen);
 void NotifyStreamDeckChurchHighlight(const std::string& churchName);
 // Pushes a DSP parameter value to a Stream Deck LCD display.
 void NotifyStreamDeckDspValue(const std::string& dspTarget, const std::string& param, float value);
+// Reports whether DSP_FRONT/SIDE/REAR are in Bypass (also carried by every state message).
+void NotifyStreamDeckDspBypass(bool bypass);
 
 struct AhlbornSwitchInfo;
 

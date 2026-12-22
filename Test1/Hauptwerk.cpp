@@ -1060,12 +1060,56 @@ namespace
         return target.rfind("GAIN_", 0) == 0;
     }
 
+    bool IsEqParam(const std::string& param)
+    {
+        if (param == "OGainA")
+            return true;
+        return param.size() == 4 && param.compare(0, 3, "EQA") == 0 && param[3] >= '0' && param[3] <= '6';
+    }
+
+    // Memory key: "GAIN_xxx" for /GAIN_xxx/Gain (legacy INI key), "EQ_xxx/EQAn" for the
+    // EQ_xxx graphic EQ parameters. Empty when the parameter is not remembered.
+    std::string MemoryKey(const std::string& target, const std::string& param)
+    {
+        if (IsGainTarget(target) && param == "Gain")
+            return target;
+        if (target.rfind("EQ_", 0) == 0 && IsEqParam(param))
+            return target + "/" + param;
+        return std::string();
+    }
+
+    void SplitMemoryKey(const std::string& key, std::string& target, std::string& param)
+    {
+        size_t slash = key.find('/');
+        target = key.substr(0, slash);
+        param = (slash == std::string::npos) ? std::string("Gain") : key.substr(slash + 1);
+    }
+
+    bool IsMemoryKey(const std::string& key)
+    {
+        std::string target, param;
+        SplitMemoryKey(key, target, param);
+        return !MemoryKey(target, param).empty();
+    }
+
     void SendGainValues(const std::map<std::string, float>& values)
     {
         for (const auto& kv : values)
         {
-            std::wstring address = L"/" + std::wstring(kv.first.begin(), kv.first.end()) + L"/Gain";
-            SendBiduleOscFloatCommand(address, kv.second);
+            std::string target, param;
+            SplitMemoryKey(kv.first, target, param);
+            std::string a = "/" + target + "/" + param;
+            SendBiduleOscFloatCommand(std::wstring(a.begin(), a.end()), kv.second);
+        }
+    }
+
+    void NotifyGainValues(const std::map<std::string, float>& values)
+    {
+        for (const auto& kv : values)
+        {
+            std::string target, param;
+            SplitMemoryKey(kv.first, target, param);
+            NotifyStreamDeckDspValue(target, param, kv.second);
         }
     }
 }
@@ -1087,7 +1131,7 @@ void BiduleGainMemoryArmRestore(const std::wstring& profilePath)
             std::string target;
             for (size_t i = 0; i < eq; ++i)
                 target.push_back(static_cast<char>(line[i]));
-            if (!IsGainTarget(target))
+            if (!IsMemoryKey(target))
                 continue;
             long micro = wcstol(line.c_str() + eq + 1, nullptr, 10);
             float v = static_cast<float>(micro) / 1000000.0f;
@@ -1109,7 +1153,7 @@ void BiduleGainMemoryArmRestore(const std::wstring& profilePath)
     if (values.empty())
         return;
 
-    printf("[GainMem] %zu remembered gain value(s) for '%S' will be re-applied after load.\n", values.size(), section.c_str());
+    printf("[GainMem] %zu remembered gain/EQ value(s) for '%S' will be re-applied after load.\n", values.size(), section.c_str());
 
     // Fallback when Bidule does not echo the loaded values.
     std::thread([gen]()
@@ -1126,10 +1170,9 @@ void BiduleGainMemoryArmRestore(const std::wstring& profilePath)
             for (const auto& kv : toSend)
                 g_gainCurrent[kv.first] = kv.second;
         }
-        printf("[GainMem] No gain echo from Bidule, re-applying remembered gains now.\n");
+        printf("[GainMem] No gain echo from Bidule, re-applying remembered gain/EQ values now.\n");
         SendGainValues(toSend);
-        for (const auto& kv : toSend)
-            NotifyStreamDeckDspValue(kv.first, "Gain", kv.second);
+        NotifyGainValues(toSend);
     }).detach();
 }
 
@@ -1165,33 +1208,36 @@ void BiduleGainMemorySave(const std::wstring& profilePath)
         wchar_t val[32];
         swprintf_s(val, L"%ld", static_cast<long>(std::lround(kv.second * 1000000.0f)));
         WritePrivateProfileStringW(section.c_str(), key.c_str(), val, ini.c_str());
-        printf("[GainMem] Saved %s = %.6f (%.1f dB) for '%S'\n", kv.first.c_str(), kv.second, kv.second * 60.0f - 30.0f, section.c_str());
+        bool isEq = kv.first.find('/') != std::string::npos;
+        float db = isEq ? kv.second * 24.0f - 12.0f : kv.second * 60.0f - 30.0f;
+        printf("[GainMem] Saved %s = %.6f (%.1f dB) for '%S'\n", kv.first.c_str(), kv.second, db, section.c_str());
     }
 }
 
 void BiduleGainMemoryNoteSent(const std::string& oscAddress, float value)
 {
-    // Expected form: /GAIN_xxx/Gain
+    // Expected form: /GAIN_xxx/Gain or /EQ_xxx/EQAn, /EQ_xxx/OGainA
     if (oscAddress.size() < 2 || oscAddress[0] != '/')
         return;
     size_t slash = oscAddress.find('/', 1);
-    if (slash == std::string::npos || oscAddress.compare(slash + 1, std::string::npos, "Gain") != 0)
+    if (slash == std::string::npos)
         return;
-    std::string target = oscAddress.substr(1, slash - 1);
-    if (!IsGainTarget(target))
+    std::string key = MemoryKey(oscAddress.substr(1, slash - 1), oscAddress.substr(slash + 1));
+    if (key.empty())
         return;
 
     std::lock_guard<std::mutex> lock(g_gainMemMutex);
-    g_gainCurrent[target] = value;
+    g_gainCurrent[key] = value;
     ULONGLONG now = GetTickCount64();
     bool pending = !g_gainRestoreSent && (now - g_gainArmTick) < kGainRestorePendingMs;
     if (pending || now < g_gainRestoreUntil)
-        g_gainRestore[target] = value;
+        g_gainRestore[key] = value;
 }
 
-float BiduleGainMemoryOnEcho(const std::string& target, float value)
+float BiduleGainMemoryOnEcho(const std::string& target, const std::string& param, float value)
 {
-    if (!IsGainTarget(target))
+    const std::string key = MemoryKey(target, param);
+    if (key.empty())
         return value;
 
     std::map<std::string, float> toSend;
@@ -1209,14 +1255,14 @@ float BiduleGainMemoryOnEcho(const std::string& target, float value)
             for (const auto& kv : toSend)
                 g_gainCurrent[kv.first] = kv.second;
         }
-        auto it = g_gainRestore.find(target);
+        auto it = g_gainRestore.find(key);
         if (now < g_gainRestoreUntil && it != g_gainRestore.end())
             result = it->second;
-        g_gainCurrent[target] = result;
+        g_gainCurrent[key] = result;
     }
     if (!toSend.empty())
     {
-        printf("[GainMem] Re-applying %zu remembered gain value(s) after profile load.\n", toSend.size());
+        printf("[GainMem] Re-applying %zu remembered gain/EQ value(s) after profile load.\n", toSend.size());
         SendGainValues(toSend);
     }
     return result;
@@ -1638,11 +1684,13 @@ namespace
         {
             printf("[AudioRouting] Organ %S: no rank audio options in '%S'; DSP mode and Matrix left unchanged.\n",
                    uniqueOrganId.c_str(), audio.configPath.c_str());
+            NotifyStreamDeckDspBypass(false);
             return;
         }
 
         int truncation = audio.DominantTruncation();
         bool bypass = truncation <= 1;
+        NotifyStreamDeckDspBypass(bypass);
         printf("[AudioRouting] Organ %S: truncation %d (%S)%s -> DSPs %s.\n",
                uniqueOrganId.c_str(), truncation, TruncationModeLabel(truncation).c_str(),
                audio.truncationCounts.size() > 1 ? " [mixed, most ranks]" : "",
@@ -1785,6 +1833,16 @@ void BiduleAudioRoutingArm(const std::wstring& uniqueOrganId)
     }
     if (!uniqueOrganId.empty())
         ScheduleBiduleAudioRoutingFallback(gen);
+
+    // The Stream Deck shows the DSP mode as soon as the organ's profile is opening,
+    // without waiting for the routing to be applied.
+    bool bypass = false;
+    if (!uniqueOrganId.empty())
+    {
+        OrganAudioConfigSummary audio = AnalyzeOrganAudioConfig(uniqueOrganId);
+        bypass = audio.found && audio.DominantTruncation() <= 1;
+    }
+    NotifyStreamDeckDspBypass(bypass);
 }
 
 // ===========================================================================
@@ -2242,7 +2300,20 @@ namespace
             return;
         }
         printf("[OSC] Gain from %s: %.6f (%.1f dB)\n", target.c_str(), msg.floatArg, msg.floatArg * 60.0f - 30.0f);
-        NotifyStreamDeckDspValue(target, "Gain", BiduleGainMemoryOnEcho(target, msg.floatArg));
+        NotifyStreamDeckDspValue(target, "Gain", BiduleGainMemoryOnEcho(target, "Gain", msg.floatArg));
+    }
+
+    // /EQ_xxx/EQA0..EQA6, /EQ_xxx/OGainA <float 0..1>  — graphic EQ band/output gain
+    // (linear, -12..+12 dB; 0.5 = 0 dB). EQ_FRONT/EQ_SIDE/EQ_REAR drive the Stream Deck EQ page.
+    void OnEqParam(const std::string& target, const OscMessage& msg)
+    {
+        if (target.rfind("EQ_", 0) != 0 || !msg.hasFloat)
+            return;
+        std::string t, param;
+        if (!SplitOscAddress(msg.address, t, param))
+            return;
+        printf("[OSC] %s from %s: %.6f (%+.1f dB)\n", param.c_str(), target.c_str(), msg.floatArg, msg.floatArg * 24.0f - 12.0f);
+        NotifyStreamDeckDspValue(target, param, BiduleGainMemoryOnEcho(target, param, msg.floatArg));
     }
 
     // /GAIN_xxx/Mode <0|1>  — gain plugin mode (0 = processing, 1 = mute).
@@ -2263,6 +2334,8 @@ namespace
         { "Amplitude", &OnAmplitude },
         { "Gain", &OnGain },
         { "Empty_profile", &OnEmptyProfile },
+        { "EQA0", &OnEqParam }, { "EQA1", &OnEqParam }, { "EQA2", &OnEqParam }, { "EQA3", &OnEqParam },
+        { "EQA4", &OnEqParam }, { "EQA5", &OnEqParam }, { "EQA6", &OnEqParam }, { "OGainA", &OnEqParam },
         // Add more DSP parameter commands here.
     };
 
@@ -2272,6 +2345,8 @@ namespace
         { "Maximum_sample", &OnAudioLevel },
         { "Amplitude", &OnAmplitude },
         { "Gain", &OnGain },
+        { "EQA0", &OnEqParam }, { "EQA1", &OnEqParam }, { "EQA2", &OnEqParam }, { "EQA3", &OnEqParam },
+        { "EQA4", &OnEqParam }, { "EQA5", &OnEqParam }, { "EQA6", &OnEqParam }, { "OGainA", &OnEqParam },
         // Add more audio-level commands here.
     };
 

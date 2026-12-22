@@ -15,11 +15,12 @@ bool SendBiduleOscIntCommand(const std::wstring& address, int value, unsigned sh
 // GAIN_xxx plugin value memory. The GAIN plugins drop host-set (OSC) gain values
 // when Bidule saves the profile, so the bridge remembers the gains per profile in
 // BiduleProfiles\GainMemory.ini and re-applies them after the profile is opened.
+// The EQ_xxx graphic EQ parameters (EQA0..EQA6, OGainA) are remembered the same way.
 void BiduleGainMemoryArmRestore(const std::wstring& profilePath); // empty path = nothing to restore
 void BiduleGainMemorySave(const std::wstring& profilePath);
 void BiduleGainMemoryNoteSent(const std::string& oscAddress, float value);
 // Returns the value to report to the Stream Deck (stored value while restoring).
-float BiduleGainMemoryOnEcho(const std::string& target, float value);
+float BiduleGainMemoryOnEcho(const std::string& target, const std::string& param, float value);
 // Sets the DSP modes (/DSP_xxx/Mode) and the Matrix crosspoints from the organ's
 // rank audio options once the just-opened Bidule profile is loaded.
 void BiduleAudioRoutingArm(const std::wstring& uniqueOrganId);

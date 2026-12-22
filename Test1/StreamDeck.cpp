@@ -601,6 +601,9 @@ static void LoadOrganWithPresetWorker(int index, int preset)
     SendPresetLoadResult(index, preset, true, "");
 }
 
+// DSP_FRONT/SIDE/REAR in Bypass for the loaded organ (set by the Bidule audio routing).
+static std::atomic<bool> g_streamDeckDspBypass{ false };
+
 static std::string BuildStateJson(int loadedIndex)
 {
     bool consoleConnected = (deviceState.load() == DeviceState::Connected);
@@ -637,6 +640,7 @@ static std::string BuildStateJson(int loadedIndex)
            ",\"midiDisplayPort\":" + std::to_string(GetDisplayPortBState()) +
            ",\"midiBridgePort\":" + std::to_string(GetBridgeVirtualPortState()) +
            ",\"lastOrganIndex\":" + std::to_string(ResolveLastLoadedOrganIndex()) +
+           ",\"dspBypass\":" + std::string((effectiveLoadedIndex > 0 && g_streamDeckDspBypass.load()) ? "true" : "false") +
            ",\"biduleRunning\":" + std::string((IsProcessRunningByName(L"bidule.exe") || IsProcessRunningByName(L"Bidule.exe")) ? "true" : "false") + "}";
 }
 
@@ -1598,9 +1602,20 @@ void NotifyStreamDeckOrganUnloaded(bool resetSwitches)
     }
 
     g_altiverbUiOpen.store(false);
+    g_streamDeckDspBypass.store(false);
     // Clear any church highlight so the cyan border does not persist after unload.
     NotifyStreamDeckChurchHighlight("");
     PipeSend(BuildStateJson(0));
+}
+
+void NotifyStreamDeckDspBypass(bool bypass)
+{
+    g_streamDeckDspBypass.store(bypass);
+    if (!g_pipeConnected)
+        return;
+    std::string msg = std::string("{\"type\":\"dspBypass\",\"bypass\":") + (bypass ? "true" : "false") + "}";
+    printf("[NotifyStreamDeckDspBypass] Sending: %s\n", msg.c_str());
+    PipeSend(msg);
 }
 
 void NotifyStreamDeckAltiverbUiState(bool isOpen)

@@ -6124,14 +6124,16 @@ namespace
         unsigned long long created = 0;
         if (!GetFileCreationTime64(GetPresetFilePath(uniqueOrganId, PresetFile::Config, 0), created))
         {
-            // No organ settings and no cache in use. When the preset had files (it
-            // was fingerprinted) they were deleted by hand: the preset in use restarts
-            // empty with the first free number, so the next files Hauptwerk writes do
-            // not inherit the name of the deleted preset. A preset just created and
-            // still waiting for its files is left alone.
+            // No organ settings and no cache in use. When the preset had files (it was
+            // fingerprinted, or dated by an older bridge that did not fingerprint) they
+            // were deleted by hand: the preset in use restarts empty with the first free
+            // number, so the next files Hauptwerk writes do not inherit the name of the
+            // deleted preset. A brand-new empty preset (no fingerprint, no date) is still
+            // waiting for its files and is left alone.
             if (CachePresetFileExists(GetPresetFilePath(uniqueOrganId, PresetFile::Cache, 0)))
                 return changed;
-            if (meta.presets[meta.current].configCreated == 0)
+            const CachePresetMeta& cur = meta.presets[meta.current];
+            if (cur.configCreated == 0 && cur.date.empty())
                 return changed;
             int n = 1;
             while (onDisk.count(n) ||
@@ -6345,6 +6347,19 @@ std::vector<HauptwerkCachePreset> EnumerateCachePresets(const std::wstring& uniq
             p.name = DefaultPresetName(n);
         result.push_back(p);
     }
+
+    std::wstring listed;
+    for (const auto& p : result)
+    {
+        wchar_t item[96] = {};
+        swprintf_s(item, L" %02d%s(cache=%d cfg=%d)", p.number, p.isCurrent ? L"*" : L"",
+                   p.hasCache ? 1 : 0, p.hasConfig ? 1 : 0);
+        listed += item;
+    }
+    printf("[CachePreset] Organ %S: current Preset%02d, %zu preset(s) in metadata; listed:%S\n"
+           "[CachePreset]   settings folder: %S\n[CachePreset]   cache folder:    %S\n",
+           uniqueOrganId.c_str(), cur, meta.presets.size(), listed.c_str(),
+           GetOrganSettingsFolderPath().c_str(), GetOrganCacheFolderPath().c_str());
     return result;
 }
 

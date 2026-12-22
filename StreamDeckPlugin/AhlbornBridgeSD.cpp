@@ -181,7 +181,8 @@ static std::map<std::string, int> g_gaugeValueByContext;
 // Hauptwerk display (Stream Deck +XL encoders). Key 28 (Hauptwerk level meter)
 // toggles g_hwActive; dial 5 cycles the mode; dials 0-4 show the values that
 // will be received via SysEx from Hauptwerk's Display Port (B).
-enum HwDisplayMode { HW_MODE_AUDIO = 0, HW_MODE_PITCH = 1, HW_MODE_PLAYER = 2 };
+enum HwDisplayMode { HW_MODE_AUDIO = 0, HW_MODE_PITCH = 1, HW_MODE_PLAYER = 2, HW_MODE_EQ = 3 };
+constexpr int kHwModeCount = 4;
 // Main mode selected by the level meter keys 28-31.
 enum HwMainMode { MAIN_HAUPTWERK = 0, MAIN_DSP_FRONT = 1, MAIN_DSP_SIDE = 2, MAIN_DSP_REAR = 3 };
 enum DspSubMode { DSP_SUB_AUDIO = 0, DSP_SUB_REVERB = 1, DSP_SUB_EQ = 2 };
@@ -302,6 +303,9 @@ static const char* const kGainTargets[3] = { "GAIN_FRONT", "GAIN_SIDE", "GAIN_RE
 static const char* const kGainTitles[3] = { "FRONT", "SIDE", "REAR" };
 static const char* const kGainColors[3] = { "#21b07a", "#8a7cf0", "#e5603a" };
 static bool g_gainMuted[3] = { false, false, false };
+// DSP_FRONT/SIDE/REAR in Bypass (organ with full release samples), reported by the
+// bridge: the FRONT/SIDE/REAR meter keys show BYPASS and the church keys are disabled.
+static std::atomic<bool> g_dspBypass{ false };
 static ULONGLONG g_gainDialDownTick[3] = { 0, 0, 0 };
 static constexpr ULONGLONG kDialHoldMs = 500;
 static std::atomic<unsigned> g_gainPressGen[3];
@@ -312,6 +316,54 @@ static int GainIndexFromTarget(const std::string& t)
 {
     for (int i = 0; i < 3; ++i) if (t == kGainTargets[i]) return i;
     return -1;
+}
+// Hauptwerk EQ sub-mode: one 7-band + output graphic EQ per speaker group on
+// displays 0..2 (FRONT, SIDE, REAR). Bidule nodes EQ_FRONT/EQ_SIDE/EQ_REAR,
+// parameters EQA0..EQA6 and OGainA, OSC 0..1 linear = -12..+12 dB.
+// Values, selection and edit flags are protected by g_hwDisplayMutex.
+constexpr int kEqBands = 8;
+constexpr float kEqMinDb = -12.0f;
+constexpr float kEqMaxDb = 12.0f;
+constexpr ULONGLONG kEqEchoGuardMs = 400;
+static const char* const kEqTargets[3] = { "EQ_FRONT", "EQ_SIDE", "EQ_REAR" };
+static const char* const kEqParams[kEqBands] = { "EQA0", "EQA1", "EQA2", "EQA3", "EQA4", "EQA5", "EQA6", "OGainA" };
+static const char* const kEqLabels[kEqBands] = { "64", "150", "350", "1K", "2K", "6K", "12K", "OUT" };
+static const char* const kEqFreqText[kEqBands] = { "64 Hz", "150 Hz", "350 Hz", "1 kHz", "2 kHz", "6 kHz", "12 kHz", "OUTPUT" };
+struct EqValues
+{
+    bool known[kEqBands] = {};
+    float db[kEqBands] = {};
+    ULONGLONG sentTick[kEqBands] = {};   // last local change; older echoes are ignored
+};
+static EqValues g_eq[3];
+static int g_eqSel[3] = { 0, 0, 0 };
+static bool g_eqEdit[3] = { false, false, false };
+static int g_eqLast = 0;                  // EQ shown in detail on display 3
+static ULONGLONG g_eqDialDownTick[3] = { 0, 0, 0 };
+static std::atomic<unsigned> g_eqPressGen[3];
+static std::atomic<bool> g_eqHoldFired[3];
+// Display 3 dial held this long resets the whole EQ in use.
+constexpr ULONGLONG kEqResetHoldMs = 1000;
+static std::atomic<unsigned> g_eqResetGen{ 0 };
+static int EqIndexFromTarget(const std::string& t)
+{
+    for (int i = 0; i < 3; ++i) if (t == kEqTargets[i]) return i;
+    return -1;
+}
+static int EqBandFromParam(const std::string& p)
+{
+    for (int i = 0; i < kEqBands; ++i) if (p == kEqParams[i]) return i;
+    return -1;
+}
+static inline float EqDbToValue(float db) { return (db - kEqMinDb) / (kEqMaxDb - kEqMinDb); }
+static inline float EqValueToDb(float v) { return kEqMinDb + v * (kEqMaxDb - kEqMinDb); }
+// Makes ei the EQ in use (caller holds g_hwDisplayMutex): only that EQ shows the
+// slider selection, the other two leave edit mode.
+static void ActivateEqLocked(int ei)
+{
+    for (int i = 0; i < 3; ++i)
+        if (i != ei) g_eqEdit[i] = false;
+    g_eqLast = ei;
 }
 // Last time the dial/press sent /GAIN_FRONT/Amplitude; feedback arriving
 // shortly after is our own linear value echoed back, not dB, so ignore it.
@@ -1046,17 +1098,28 @@ static std::string BuildLevelMeterSvg(float level, float dB, const std::string& 
     // its caption and border turn green, like a loaded organ key.
     const int labelMain = MeterLabelToMain(label);
     const bool hwSelected = (labelMain >= 0) && (labelMain == g_hwMain.load());
-    const std::string borderColor = hwSelected ? "#39d353" : "#2a2f37";
-    const std::string borderWidth = hwSelected ? "6" : "3";
-    const std::string labelColor = hwSelected ? "#39d353" : "#e6edf3";
-    const std::string bgColor = hwSelected ? "#18301f" : "#161a20";
+    // DSP meters (FRONT/SIDE/REAR) while the DSPs are in Bypass.
+    const bool bypass = labelMain > MAIN_HAUPTWERK && g_dspBypass.load();
+    const std::string borderColor = hwSelected ? "#39d353" : (bypass ? "#f2a33a" : "#2a2f37");
+    const std::string borderWidth = hwSelected ? "6" : (bypass ? "4" : "3");
+    const std::string labelColor = hwSelected ? "#39d353" : (bypass ? "#f2a33a" : "#e6edf3");
+    const std::string bgColor = hwSelected ? "#18301f" : (bypass ? "#2a2110" : "#161a20");
 
     std::string svg = "<svg width='144' height='144' xmlns='http://www.w3.org/2000/svg'>";
     svg += "<rect width='144' height='144' rx='14' fill='#0f1115'/>";
     svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='" + bgColor + "' stroke='" + borderColor + "' stroke-width='" + borderWidth + "'/>";
-    // Small action-type tag so the key is identifiable even with no signal.
-    svg += "<rect x='40' y='14' width='64' height='17' rx='8' fill='#1d2630' stroke='#30475e' stroke-width='1'/>";
-    svg += "<text x='72' y='26' font-family='Arial' font-size='10' fill='#6ab0ff' text-anchor='middle' font-weight='bold' letter-spacing='1.5'>AUDIO VU</text>";
+    // Small action-type tag so the key is identifiable even with no signal
+    // (BYPASS while the DSPs are bypassed).
+    if (bypass)
+    {
+        svg += "<rect x='36' y='12' width='72' height='20' rx='10' fill='#f2a33a'/>";
+        svg += "<text x='72' y='26' font-family='Arial' font-size='12' fill='#1a1206' text-anchor='middle' font-weight='bold' letter-spacing='1.5'>BYPASS</text>";
+    }
+    else
+    {
+        svg += "<rect x='40' y='14' width='64' height='17' rx='8' fill='#1d2630' stroke='#30475e' stroke-width='1'/>";
+        svg += "<text x='72' y='26' font-family='Arial' font-size='10' fill='#6ab0ff' text-anchor='middle' font-weight='bold' letter-spacing='1.5'>AUDIO VU</text>";
+    }
     // Channel name badge (prominent).
     svg += "<text x='72' y='52' font-family='Arial' font-size='18' fill='" + labelColor + "' text-anchor='middle' font-weight='bold' letter-spacing='1'>" + XmlEscape(label) + "</text>";
     // Track background
@@ -1883,6 +1946,7 @@ static std::string HwModeName(int mode)
     {
     case HW_MODE_PITCH:  return "PITCH";
     case HW_MODE_PLAYER: return "PLAYER";
+    case HW_MODE_EQ:     return "EQ";
     default:             return "AUDIO";
     }
 }
@@ -2046,6 +2110,199 @@ static std::string BuildDspMasterInSvg(const std::string& dspName, bool known, f
     return s + "</svg>";
 }
 
+// ─── Hauptwerk EQ sub-mode ──────────────────────────────────────────────
+// Slider x positions: 7 bands, then the dB scale column (x=161) and OUT.
+static const int kEqKnobX[kEqBands] = { 12, 33, 54, 75, 96, 117, 138, 186 };
+constexpr int kEqTrackTop = 35;
+constexpr int kEqTrackBottom = 91;
+
+static int EqDbToY(float db)
+{
+    float f = (db - kEqMinDb) / (kEqMaxDb - kEqMinDb);
+    if (f < 0.0f) f = 0.0f;
+    if (f > 1.0f) f = 1.0f;
+    return kEqTrackBottom - static_cast<int>(lroundf(f * (kEqTrackBottom - kEqTrackTop)));
+}
+
+static std::string FormatEqDb(float db)
+{
+    if (fabsf(db) < 0.05f) db = 0.0f;
+    char b[16];
+    snprintf(b, sizeof(b), db > 0.0f ? "+%.1f" : "%.1f", db);
+    return b;
+}
+
+static int EqBandFromTapX(int x)
+{
+    int best = 0;
+    for (int i = 1; i < kEqBands; ++i)
+        if (abs(kEqKnobX[i] - x) < abs(kEqKnobX[best] - x)) best = i;
+    return best;
+}
+
+// Displays 0..2: graphic EQ (7 bands + OUT) in the style of a hardware EQ panel.
+// The selected slider is framed; in edit mode frame, knob and value turn yellow.
+static std::string BuildHwEqSvg(int ei)
+{
+    EqValues v;
+    int sel;
+    bool edit, active;
+    {
+        std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+        v = g_eq[ei];
+        sel = g_eqSel[ei];
+        edit = g_eqEdit[ei];
+        active = (g_eqLast == ei);
+    }
+    const std::string accent = kGainColors[ei];
+    const std::string hi = edit ? "#ffd54a" : "#ffffff";
+    // Background gradient tinted with the speaker group colour (FRONT green, SIDE purple, REAR orange).
+    static const char* const kEqBgTop[3] = { "#2e7a64", "#5d52a6", "#a0583a" };
+    static const char* const kEqBgBottom[3] = { "#143d31", "#2a2560", "#55291a" };
+    char buf[1024];
+
+    std::string s = std::string("<svg width='200' height='100' xmlns='http://www.w3.org/2000/svg'><defs>"
+        "<linearGradient id='eqbg' x1='0' y1='0' x2='0' y2='1'>"
+        "<stop offset='0' stop-color='") + kEqBgTop[ei] + "'/><stop offset='1' stop-color='" + kEqBgBottom[ei] + "'/></linearGradient>"
+        "<linearGradient id='eqknob' x1='0' y1='0' x2='0' y2='1'>"
+        "<stop offset='0' stop-color='#f6eed9'/><stop offset='0.5' stop-color='#d9cca9'/><stop offset='1' stop-color='#a39376'/></linearGradient>"
+        "</defs><rect width='200' height='100' fill='url(#eqbg)'/>";
+
+    // Title pill: solid light pill on the EQ in use, dimmed on the others.
+    if (active)
+    {
+        s += "<rect x='3' y='2' width='62' height='14' rx='3' fill='#ffffff' fill-opacity='0.92' stroke='" + accent + "' stroke-width='2'/>";
+        s += "<text x='34' y='12.5' font-family='Arial' font-size='10' font-weight='bold' fill='#141518' text-anchor='middle'>EQ " +
+             std::string(kGainTitles[ei]) + "</text>";
+    }
+    else
+    {
+        s += "<rect x='3' y='2' width='62' height='14' rx='3' fill='#000000' fill-opacity='0.35' stroke='" + accent + "' stroke-width='1' stroke-opacity='0.6'/>";
+        s += "<text x='34' y='12.5' font-family='Arial' font-size='10' font-weight='bold' fill='#ffffff' fill-opacity='0.55' text-anchor='middle'>EQ " +
+             std::string(kGainTitles[ei]) + "</text>";
+    }
+    // Selected band value and slider frame only on the EQ in use.
+    if (active)
+    {
+        std::string val = std::string(kEqLabels[sel]) + "  " + (v.known[sel] ? FormatEqDb(v.db[sel]) : std::string("---")) + " dB";
+        s += "<text x='197' y='13' font-family='Arial' font-size='10' font-weight='bold' fill='" + hi + "' text-anchor='end'>" +
+             (edit ? std::string("EDIT \xC2\xB7 ") : std::string()) + val + "</text>";
+
+        snprintf(buf, sizeof(buf),
+            "<rect x='%d' y='19' width='20' height='79' rx='3' fill='%s' fill-opacity='%s' stroke='%s' stroke-opacity='0.8' stroke-width='%s'/>",
+            kEqKnobX[sel] - 10, hi.c_str(), edit ? "0.16" : "0.10", hi.c_str(), edit ? "1.5" : "1");
+        s += buf;
+    }
+
+    // dB scale between the bands and OUT.
+    static const int kScaleDb[5] = { 12, 6, 0, -6, -12 };
+    for (int d : kScaleDb)
+    {
+        snprintf(buf, sizeof(buf),
+            "<text x='161' y='%d' font-family='Arial' font-size='7' fill='#e8d9a8' text-anchor='middle'>%d</text>",
+            EqDbToY(static_cast<float>(d)) + 2, d);
+        s += buf;
+    }
+
+    for (int i = 0; i < kEqBands; ++i)
+    {
+        const int x = kEqKnobX[i];
+        const bool isSel = active && (i == sel);
+        snprintf(buf, sizeof(buf),
+            "<text x='%d' y='28' font-family='Arial' font-size='8' font-weight='%s' fill='%s' text-anchor='middle'>%s</text>",
+            x, isSel ? "bold" : "normal", isSel ? hi.c_str() : "#e8d9a8", kEqLabels[i]);
+        s += buf;
+        for (int d : kScaleDb)
+        {
+            int y = EqDbToY(static_cast<float>(d));
+            const char* col = d == 0 ? "#e8d9a8" : "#0b0c0e";
+            snprintf(buf, sizeof(buf),
+                "<rect x='%d' y='%d' width='4' height='1' fill='%s'/><rect x='%d' y='%d' width='4' height='1' fill='%s'/>",
+                x - 9, y, col, x + 5, y, col);
+            s += buf;
+        }
+        snprintf(buf, sizeof(buf),
+            "<rect x='%.1f' y='%d' width='3' height='%d' rx='1.5' fill='#0b0c0e'/>",
+            x - 1.5, kEqTrackTop - 3, kEqTrackBottom - kEqTrackTop + 6);
+        s += buf;
+
+        const int y = EqDbToY(v.known[i] ? v.db[i] : 0.0f);
+        snprintf(buf, sizeof(buf),
+            "<g opacity='%s'>"
+            "<rect x='%d' y='%d' width='16' height='10' rx='2' fill='#000000' fill-opacity='0.35'/>"
+            "<rect x='%d' y='%d' width='16' height='10' rx='2' fill='url(#eqknob)' stroke='%s' stroke-width='%s'/>"
+            "<rect x='%d' y='%d' width='12' height='1' fill='#8a7c5c'/>"
+            "<rect x='%d' y='%d' width='12' height='1' fill='#4a402c'/>"
+            "<rect x='%d' y='%d' width='12' height='1' fill='#8a7c5c'/>"
+            "</g>",
+            v.known[i] ? "1" : "0.45",
+            x - 7, y - 4,
+            x - 8, y - 5, isSel ? hi.c_str() : "#5d533e", isSel ? "1.3" : "0.6",
+            x - 6, y - 3,
+            x - 6, y,
+            x - 6, y + 2);
+        s += buf;
+    }
+    return s + "</svg>";
+}
+
+// Display 3: the last used EQ band, large.
+static std::string BuildHwEqDetailSvg()
+{
+    int ei, sel;
+    bool edit, known;
+    float db;
+    {
+        std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+        ei = g_eqLast;
+        sel = g_eqSel[ei];
+        edit = g_eqEdit[ei];
+        known = g_eq[ei].known[sel];
+        db = g_eq[ei].db[sel];
+    }
+    const std::string color = kGainColors[ei];
+    std::string s = HwSvgOpenTinted(color);
+    s += HwCaption("EQ", kGainTitles[ei], color, kEqFreqText[sel]);
+    s += std::string("<rect x='140' y='6' width='54' height='16' rx='3' fill='") + (edit ? "#ffd54a" : "#3a3e45") + "'/>";
+    s += std::string("<text x='167' y='18' font-family='Arial' font-size='10' font-weight='bold' fill='") +
+         (edit ? "#141518" : "#c9ced6") + "' text-anchor='middle'>" + (edit ? "EDIT" : "SELECT") + "</text>";
+    s += std::string("<text x='140' y='64' font-family='Arial' font-size='26' font-weight='bold' fill='") +
+         (edit ? "#ffd54a" : "#ffffff") + "' text-anchor='end'>" + (known ? FormatEqDb(db) : std::string("---")) + "</text>";
+    s += "<text x='148' y='64' font-family='Arial' font-size='14' fill='#c9ced6'>dB</text>";
+    // Centre-zero bar (-12 .. +12 dB).
+    const int x = 12, y = 76, w = 176, h = 7;
+    int zx = x + w / 2;
+    int vx = x + static_cast<int>(w * EqDbToValue(known ? db : 0.0f));
+    s += "<rect x='" + std::to_string(x) + "' y='" + std::to_string(y) + "' width='" + std::to_string(w) + "' height='" + std::to_string(h) + "' fill='#2a2d33'/>";
+    int a = (std::min)(zx, vx), b = (std::max)(zx, vx);
+    if (b > a)
+        s += "<rect x='" + std::to_string(a) + "' y='" + std::to_string(y) + "' width='" + std::to_string(b - a) + "' height='" + std::to_string(h) + "' fill='" + color + "'/>";
+    s += "<rect x='" + std::to_string(zx - 1) + "' y='" + std::to_string(y - 6) + "' width='2' height='" + std::to_string(h + 12) + "' fill='#ffffff'/>";
+    s += "<text x='100' y='97' font-family='Arial' font-size='8' fill='#8a8f98' text-anchor='middle'>HOLD: ALL BANDS 0 dB</text>";
+    return s + "</svg>";
+}
+
+// Display 4: EQ controls legend.
+static std::string BuildHwEqHelpSvg()
+{
+    std::string s = HwSvgOpen();
+    s += "<text x='12' y='19' font-family='Arial' font-size='14' font-weight='bold' fill='#e6edf3'>GRAPHIC <tspan fill='#e8d9a8'>EQ</tspan></text>";
+    static const char* const rows[5][2] = {
+        { "ROTATE", "select band / value" },
+        { "PRESS",  "edit on / off" },
+        { "HOLD",   "band to 0 dB" },
+        { "TAP",    "select + edit" },
+        { "DIAL 3", "hold: whole EQ 0 dB" },
+    };
+    for (int i = 0; i < 5; ++i)
+    {
+        int y = 36 + i * 13;
+        s += "<text x='12' y='" + std::to_string(y) + "' font-family='Arial' font-size='10' font-weight='bold' fill='#e8d9a8'>" + rows[i][0] + "</text>";
+        s += "<text x='66' y='" + std::to_string(y) + "' font-family='Arial' font-size='10' fill='#c9ced6'>" + rows[i][1] + "</text>";
+    }
+    return s + "</svg>";
+}
+
 static std::string BuildHwDisplaySvg(int displayIndex)
 {
     int mode = g_hwMode.load();
@@ -2092,6 +2349,12 @@ static std::string BuildHwDisplaySvg(int displayIndex)
             }
             return BuildDspReverbTimeSvg(MainModeName(main), rv.timeKnown, rv.timePct);
         }
+    }
+    if (HwSubActive(HW_MODE_EQ))
+    {
+        if (displayIndex >= 0 && displayIndex <= 2) return BuildHwEqSvg(displayIndex);
+        if (displayIndex == 3) return BuildHwEqDetailSvg();
+        return BuildHwEqHelpSvg();
     }
     if (g_hwMain.load() != MAIN_HAUPTWERK || mode != HW_MODE_AUDIO)
         return BuildHwPendingSvg(mode);  // DSP / Pitch / Player layouts to be defined
@@ -3301,6 +3564,22 @@ static void SendDspReverbTime(int di, float pct)
     Log("[SD] hwdisplay: %s Reverb Time -> %.0f %% (%s)", DspIndexToTarget(di), pct, vbuf);
 }
 
+// Sets one EQ band/output locally and in Bidule (/EQ_xxx/EQAn, 0..1 = -12..+12 dB).
+static void SetEqBand(int ei, int band, float db)
+{
+    {
+        std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+        g_eq[ei].known[band] = true;
+        g_eq[ei].db[band] = db;
+        g_eq[ei].sentTick[band] = GetTickCount64();
+    }
+    char vbuf[32];
+    snprintf(vbuf, sizeof(vbuf), "%.6f", EqDbToValue(db));
+    PipeSend(std::string("{\"type\":\"biduleOscFloat\",\"address\":\"/") + kEqTargets[ei] + "/" + kEqParams[band] +
+             "\",\"value\":" + vbuf + "}");
+    Log("[SD] hwdisplay: %s %s -> %.1f dB (%s)", kEqTargets[ei], kEqParams[band], db, vbuf);
+}
+
 static void PipeSend(const std::string& json)
 {
     std::lock_guard<std::mutex> lk(g_pipeMutex);
@@ -3527,14 +3806,17 @@ static void RefreshIrChurchHighlights()
         }
     }
 
+    // DSPs in Bypass: no church is in use, every church key is shown disabled.
+    const bool bypass = g_dspBypass.load();
     for (const auto& [ctx, info] : irButtons)
     {
-        bool highlighted = !current.empty() &&
+        bool highlighted = !bypass && !current.empty() &&
                            _stricmp(current.c_str(), info.organName.c_str()) == 0;
+        bool dimmed = bypass || (!current.empty() && !highlighted);
         std::string png = GetChurchThumbnailBase64(info.thumbnail);
         std::string svg;
         if (!png.empty())
-            svg = BuildIrButtonSvg(png, info.organName, highlighted, !current.empty() && !highlighted);
+            svg = BuildIrButtonSvg(png, info.organName, highlighted, dimmed);
         else
             svg = "<svg width='144' height='144' xmlns='http://www.w3.org/2000/svg'>"
                   "<rect x='0' y='0' width='144' height='144' fill='#000000'/></svg>";
@@ -3542,6 +3824,22 @@ static void RefreshIrChurchHighlights()
         SdSetTitle(ctx, "", 0);
     }
     Log("[SD] RefreshIrChurchHighlights: church='%s' buttons=%d", current.c_str(), (int)irButtons.size());
+}
+
+// Applies the DSP Bypass state reported by the bridge and redraws the affected keys.
+static void SetDspBypass(bool bypass)
+{
+    if (g_dspBypass.exchange(bypass) == bypass)
+        return;
+    Log("[SD] DSPs %s", bypass ? "in BYPASS: church keys disabled" : "processing: church keys enabled");
+    // The DSP pages of the dials cannot be selected in Bypass: go back to Hauptwerk.
+    if (bypass && g_hwMain.load() > MAIN_HAUPTWERK)
+    {
+        g_hwMain = MAIN_HAUPTWERK;
+        Log("[SD] DSPs in BYPASS -> main mode back to %s", MainModeName(MAIN_HAUPTWERK).c_str());
+    }
+    RefreshIrChurchHighlights();
+    UpdateAllButtons();
 }
 
 static void HandlePipeMessage(const std::string& msg)
@@ -3585,7 +3883,11 @@ static void HandlePipeMessage(const std::string& msg)
             g_highlightedChurch = church;
         }
         static int s_lastChurchPage = -1;
-        Log("[Pipe] churchHighlight: '%s' page=%d changed=%d", church.c_str(), page, (int)changed);
+        Log("[Pipe] churchHighlight: '%s' page=%d changed=%d bypass=%d", church.c_str(), page, (int)changed,
+            (int)g_dspBypass.load());
+        // DSPs in Bypass: no church is in use, so do not jump to its page.
+        if (g_dspBypass.load())
+            page = -1;
         // If the church lives on a different page of the OrganLoaded profile,
         // jump straight to it so the highlighted button is visible. willAppear
         // on the new page will render it already highlighted. Repeated OSC
@@ -3634,6 +3936,32 @@ static void HandlePipeMessage(const std::string& msg)
                     g_dspReverb[di].timePct = pct;
                 }
                 Log("[SD] %s Reverb Time = %.4f -> %.1f %%", dsp.c_str(), raw, pct);
+                UpdateAllHwDisplays();
+            }
+        }
+        else if (EqIndexFromTarget(dsp) >= 0 && EqBandFromParam(param) >= 0)
+        {
+            // Graphic EQ value from Bidule (0..1 = -12..+12 dB).
+            int ei = EqIndexFromTarget(dsp);
+            int band = EqBandFromParam(param);
+            float v = JsonExtractFloat(msg, "value", 0.5f);
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            float db = roundf(EqValueToDb(v) * 10.0f) / 10.0f;
+            bool stale;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                // Echoes of older values arriving while the dial is turning would make the slider jump back.
+                stale = g_eq[ei].known[band] && GetTickCount64() - g_eq[ei].sentTick[band] < kEqEchoGuardMs;
+                if (!stale)
+                {
+                    g_eq[ei].known[band] = true;
+                    g_eq[ei].db[band] = db;
+                }
+            }
+            if (!stale)
+            {
+                Log("[SD] %s %s = %.6f -> %.1f dB", dsp.c_str(), param.c_str(), v, db);
                 UpdateAllHwDisplays();
             }
         }
@@ -3807,8 +4135,14 @@ static void HandlePipeMessage(const std::string& msg)
         Log("[Pipe] Altiverb UI state update: open=%d", (int)open);
         UpdateAllButtons();
     }
+    else if (msg.find("\"type\":\"dspBypass\"") != std::string::npos)
+    {
+        SetDspBypass(JsonExtractBool(msg, "bypass", false));
+    }
     else if (msg.find("\"state\"") != std::string::npos)
     {
+        if (msg.find("\"dspBypass\":") != std::string::npos)
+            SetDspBypass(JsonExtractBool(msg, "dspBypass", false));
         int loaded = JsonExtractInt(msg, "loadedIndex");
         int loadingIndex = JsonExtractInt(msg, "loadingIndex");
         int loadingProgress = JsonExtractInt(msg, "loadingProgress");
@@ -4482,13 +4816,15 @@ static void HandleSdEvent(const std::string& json)
             }
             // Determine whether this church is the currently highlighted one;
             // every other church is dimmed while a highlight is active.
+            // DSPs in Bypass: every church key is shown disabled.
             bool highlighted = false;
             bool dimmed = false;
+            const bool bypass = g_dspBypass.load();
             {
                 std::lock_guard<std::mutex> hl(g_highlightedChurchMutex);
-                highlighted = !g_highlightedChurch.empty() &&
+                highlighted = !bypass && !g_highlightedChurch.empty() &&
                               _stricmp(g_highlightedChurch.c_str(), churchName.c_str()) == 0;
-                dimmed = !g_highlightedChurch.empty() && !highlighted;
+                dimmed = bypass || (!g_highlightedChurch.empty() && !highlighted);
             }
             std::string png = GetChurchThumbnailBase64(thumbnail);
             if (!png.empty())
@@ -4692,7 +5028,7 @@ static void HandleSdEvent(const std::string& json)
     }
     else if (event == "dialRotate" && action == "com.ahlbornbridge.hwdisplay")
     {
-        // Only dial 5 is interactive: rotation cycles Audio -> Pitch -> Player.
+        // Dial 5 rotation cycles the sub-mode (Hauptwerk: Audio -> Pitch -> Player -> EQ).
         std::string payload = JsonExtractObject(json, "payload");
         int ticks = JsonExtractInt(payload, "ticks");
         int displayIndex = -1;
@@ -4805,11 +5141,47 @@ static void HandleSdEvent(const std::string& json)
             Log("[SD] hwdisplay: %s gain -> %.1f dB (%s)", kGainTitles[gi], db, vbuf);
             UpdateAllHwDisplays();
         }
+        if (displayIndex >= 0 && displayIndex <= 2 && ticks != 0 && HwSubActive(HW_MODE_EQ))
+        {
+            // EQ: rotation moves across the 8 sliders, or changes the selected
+            // one in edit mode (0.5 dB per tick).
+            int ei = displayIndex, band;
+            bool edit;
+            float db = 0.0f;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                ActivateEqLocked(ei);
+                edit = g_eqEdit[ei];
+                band = g_eqSel[ei];
+                if (!edit)
+                {
+                    band += ticks;
+                    if (band < 0) band = 0;
+                    if (band >= kEqBands) band = kEqBands - 1;
+                    g_eqSel[ei] = band;
+                }
+                else
+                {
+                    db = (g_eq[ei].known[band] ? g_eq[ei].db[band] : 0.0f) + ticks * 0.5f;
+                    db = roundf(db * 2.0f) / 2.0f;
+                    if (db < kEqMinDb) db = kEqMinDb;
+                    if (db > kEqMaxDb) db = kEqMaxDb;
+                }
+            }
+            if (edit)
+                SetEqBand(ei, band, db);
+            UpdateAllHwDisplays();
+        }
         if (displayIndex == 5 && ticks != 0)
         {
             int main = g_hwMain.load();
             std::atomic<int>& sub = (main == MAIN_HAUPTWERK) ? g_hwMode : g_dspSub[main - 1];
-            sub = (sub.load() + (ticks > 0 ? 1 : 2)) % 3;
+            int count = (main == MAIN_HAUPTWERK) ? kHwModeCount : 3;
+            sub = (sub.load() + (ticks > 0 ? 1 : count - 1)) % count;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                for (bool& e : g_eqEdit) e = false;
+            }
             Log("[SD] hwdisplay: %s sub-mode -> %s", MainModeName(main).c_str(), CurrentSubName().c_str());
             UpdateAllHwDisplays();
         }
@@ -4821,6 +5193,27 @@ static void HandleSdEvent(const std::string& json)
             std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
             auto it = g_hwDisplayIndexByContext.find(context);
             if (it != g_hwDisplayIndexByContext.end()) displayIndex = it->second;
+        }
+        if (displayIndex == 3)
+            ++g_eqResetGen; // released before the hold time: no whole-EQ reset
+        if (displayIndex >= 0 && displayIndex <= 2 && HwSubActive(HW_MODE_EQ) && g_eqDialDownTick[displayIndex] != 0)
+        {
+            // Short press toggles between slider selection and value editing.
+            int ei = displayIndex;
+            g_eqDialDownTick[ei] = 0;
+            ++g_eqPressGen[ei]; // cancel pending hold timer
+            if (!g_eqHoldFired[ei].exchange(false))
+            {
+                bool edit;
+                {
+                    std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                    ActivateEqLocked(ei);
+                    g_eqEdit[ei] = !g_eqEdit[ei];
+                    edit = g_eqEdit[ei];
+                }
+                Log("[SD] hwdisplay: %s %s", kEqTargets[ei], edit ? "EDIT" : "SELECT");
+            }
+            UpdateAllHwDisplays();
         }
         if (displayIndex >= 2 && displayIndex <= 4 && HwSubActive(HW_MODE_AUDIO) && g_gainDialDownTick[displayIndex - 2] != 0)
         {
@@ -4854,6 +5247,93 @@ static void HandleSdEvent(const std::string& json)
             std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
             auto it = g_hwDisplayIndexByContext.find(context);
             if (it != g_hwDisplayIndexByContext.end()) displayIndex = it->second;
+        }
+        if (displayIndex >= 0 && displayIndex <= 2 && HwSubActive(HW_MODE_EQ) && event == "dialDown")
+        {
+            // Hold >= kDialHoldMs resets the selected band to 0 dB; dialUp before that toggles edit.
+            int ei = displayIndex;
+            g_eqDialDownTick[ei] = GetTickCount64();
+            g_eqHoldFired[ei] = false;
+            unsigned gen = ++g_eqPressGen[ei];
+            std::thread([ei, gen]() {
+                Sleep(static_cast<DWORD>(kDialHoldMs));
+                if (g_eqPressGen[ei].load() != gen) return;
+                g_eqHoldFired[ei] = true;
+                int band;
+                {
+                    std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                    ActivateEqLocked(ei);
+                    band = g_eqSel[ei];
+                }
+                SetEqBand(ei, band, 0.0f);
+                UpdateAllHwDisplays();
+            }).detach();
+        }
+        else if (displayIndex >= 0 && displayIndex <= 2 && HwSubActive(HW_MODE_EQ))
+        {
+            // Touch tap: select the tapped slider and edit it (tap again to leave
+            // edit mode); long touch resets that slider to 0 dB.
+            int ei = displayIndex;
+            std::string payload = JsonExtractObject(json, "payload");
+            int band = -1;
+            size_t tp = payload.find("\"tapPos\"");
+            if (tp != std::string::npos)
+            {
+                size_t lb = payload.find('[', tp);
+                if (lb != std::string::npos)
+                    band = EqBandFromTapX(atoi(payload.c_str() + lb + 1));
+            }
+            size_t hp = payload.find("\"hold\"");
+            bool hold = hp != std::string::npos && payload.find("true", hp) == payload.find_first_not_of(" :", hp + 6);
+            bool reset = false;
+            {
+                std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                ActivateEqLocked(ei);
+                if (band < 0) band = g_eqSel[ei];
+                if (hold)
+                    reset = true;
+                else if (band == g_eqSel[ei] && g_eqEdit[ei])
+                    g_eqEdit[ei] = false;
+                else
+                    g_eqEdit[ei] = true;
+                g_eqSel[ei] = band;
+            }
+            if (reset)
+                SetEqBand(ei, band, 0.0f);
+            UpdateAllHwDisplays();
+        }
+        else if (displayIndex == 3 && HwSubActive(HW_MODE_EQ))
+        {
+            // Detail display hold (dial held kEqResetHoldMs or long touch): every band
+            // and OUT of the EQ in use back to 0 dB. A short press does nothing.
+            auto resetAll = []() {
+                int ei;
+                {
+                    std::lock_guard<std::mutex> hl(g_hwDisplayMutex);
+                    ei = g_eqLast;
+                    g_eqEdit[ei] = false;
+                }
+                for (int b = 0; b < kEqBands; ++b)
+                    SetEqBand(ei, b, 0.0f);
+                Log("[SD] hwdisplay: %s all bands reset to 0 dB", kEqTargets[ei]);
+                UpdateAllHwDisplays();
+            };
+            if (event == "dialDown")
+            {
+                unsigned gen = ++g_eqResetGen;
+                std::thread([gen, resetAll]() {
+                    Sleep(static_cast<DWORD>(kEqResetHoldMs));
+                    if (g_eqResetGen.load() == gen)
+                        resetAll();
+                }).detach();
+            }
+            else
+            {
+                std::string payload = JsonExtractObject(json, "payload");
+                size_t hp = payload.find("\"hold\"");
+                if (hp != std::string::npos && payload.find("true", hp) == payload.find_first_not_of(" :", hp + 6))
+                    resetAll();
+            }
         }
         if (displayIndex >= 2 && displayIndex <= 4 && HwSubActive(HW_MODE_AUDIO) && event == "dialDown")
         {
@@ -5114,6 +5594,13 @@ static void HandleSdEvent(const std::string& json)
                     ch = it->second.meterChannel;
             }
             if (ch.empty()) ch = "AUDIO_FRONT_L";
+            // DSPs in Bypass: the FRONT/SIDE/REAR keys do nothing (no DSP page, no
+            // plugin window, no peak reset).
+            if (MeterLabelToMain(MeterChannelLabel(ch)) > MAIN_HAUPTWERK && g_dspBypass.load())
+            {
+                Log("[SD] keyDown: %s meter ignored (DSPs in Bypass)", MeterChannelLabel(ch).c_str());
+                return;
+            }
             {
                 std::lock_guard<std::mutex> tl(g_keyDownTimeMutex);
                 g_keyDownTimeByContext[context] = GetTickCount64();
@@ -5183,6 +5670,13 @@ static void HandleSdEvent(const std::string& json)
 
         if (action == "com.ahlbornbridge.ir")
         {
+            // DSPs in Bypass: churches have no effect, the key does nothing.
+            if (g_dspBypass.load())
+            {
+                Log("[SD] keyDown: IR church '%s' ignored (DSPs in Bypass)",
+                    JsonExtractString(settings, "churchName").c_str());
+                return;
+            }
             // IR church: send FRONT/SIDE/REAR IR_Autom values to Bidule.
             std::string front = JsonExtractString(settings, "oscFront");
             std::string side  = JsonExtractString(settings, "oscSide");
