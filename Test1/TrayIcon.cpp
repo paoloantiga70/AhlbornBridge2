@@ -1422,7 +1422,7 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                 584, 618, 140, 24, g_settingsHauptwerkPageHwnd, (HMENU)kHauptwerkSaveAudioAssignmentButtonId, nullptr, nullptr);
 
-            CreateWindowW(L"BUTTON", L"Clear Bidule Profile",
+            CreateWindowW(L"BUTTON", L"Clear Bidule Profiles...",
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
                 584, 648, 140, 24, g_settingsHauptwerkPageHwnd, (HMENU)kHauptwerkClearBiduleProfileButtonId, nullptr, nullptr);
 
@@ -1462,6 +1462,15 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
                 (HMENU)kStreamDeckAppAutoStartCheckId, nullptr, nullptr);
             SendMessageW(hSdAutoStartCheck, BM_SETCHECK, streamDeckAppAutoStart ? BST_CHECKED : BST_UNCHECKED, 0);
 
+            {
+                // Bidule profiles deleted by hand must not stay associated. The loaded
+                // organ is skipped: Bidule saves its profile again at unload.
+                std::vector<InstalledOrganInfo> organs = LoadInstalledOrganInfos();
+                int loaded = g_currentLoadedInstalledOrganIndex.load();
+                for (int i = 0; i < static_cast<int>(organs.size()); ++i)
+                    if (i + 1 != loaded)
+                        ReconcileOrganBiduleProfiles(organs[i].uniqueOrganId);
+            }
             RefreshHauptwerkAudioAssignmentsUI();
         }
 
@@ -1865,47 +1874,45 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
                 return 0;
             }
             const auto& organ = g_hauptwerkOrgans[selectedOrgan];
+            const std::wstring uid = organ.uniqueOrganId;
+            const wchar_t* title = L"Clear Bidule Profiles";
 
-            // Build the full path of the .bidule file (same logic as BuildBiduleProfilePathForOrgan)
-            std::wstring profileToDelete;
-            if (!organ.biduleProfile.empty())
+            if (g_currentLoadedInstalledOrganIndex.load() == selectedOrgan + 1)
             {
-                const std::wstring& p = organ.biduleProfile;
-                bool rooted = (p.size() > 2 && p[1] == L':');
-                bool unc    = (p.size() > 1 && p[0] == L'\\' && p[1] == L'\\');
-                if (rooted || unc)
-                    profileToDelete = p;
-                else
-                {
-                    wchar_t appData[MAX_PATH] = {};
-                    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData)))
-                        profileToDelete = std::wstring(appData) + L"\\AhlbornBridge2\\BiduleProfiles\\" + p;
-                }
+                MessageBoxW(hWnd, L"This organ is loaded: Bidule saves its profile again when the organ is unloaded.\n\n"
+                                  L"Unload the organ first.", title, MB_OK | MB_ICONINFORMATION);
+                return 0;
             }
 
-            // Ask confirmation if there is a file to delete
-            if (!profileToDelete.empty())
+            std::vector<std::wstring> files = ListOrganBiduleProfileFiles(uid);
+            bool deleteFiles = false;
+            if (!files.empty())
             {
-                std::wstring msg = L"Also delete the profile file on disk?\n\n" + profileToDelete;
-                int answer = MessageBoxW(hWnd, msg.c_str(), L"Clear Bidule Profile", MB_YESNOCANCEL | MB_ICONQUESTION);
+                std::wstring msg = L"Bidule profiles of '" + organ.name + L"':\n\n";
+                for (const auto& f : files)
+                {
+                    size_t sep = f.find_last_of(L"\\/");
+                    msg += L"    " + (sep == std::wstring::npos ? f : f.substr(sep + 1)) + L"\n";
+                }
+                msg += L"\nYes: delete all these files (with their backups and remembered gains).\n"
+                       L"No: only remove the association and keep the files.\n\n"
+                       L"The organ then starts from the Default template; its profile is saved again at unload.";
+                int answer = MessageBoxW(hWnd, msg.c_str(), title, MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
                 if (answer == IDCANCEL)
                     return 0;
-                if (answer == IDYES)
-                {
-                    if (!DeleteFileW(profileToDelete.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
-                        MessageBoxW(hWnd, L"Could not delete the profile file.", L"Clear Bidule Profile", MB_OK | MB_ICONWARNING);
-                }
+                deleteFiles = (answer == IDYES);
+            }
+            else if (organ.biduleProfile.empty())
+            {
+                MessageBoxW(hWnd, L"This organ has no Bidule profiles.", title, MB_OK | MB_ICONINFORMATION);
+                return 0;
             }
 
-            if (SaveInstalledOrganBiduleProfile(organ.uniqueOrganId, L""))
-            {
-                RefreshHauptwerkAudioAssignmentsUI();
-                ListView_SetItemState(g_hauptwerkOrganListHwnd, selectedOrgan, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-            }
-            else
-            {
-                MessageBoxW(hWnd, L"Failed to clear the Bidule profile.", L"Hauptwerk", MB_OK | MB_ICONERROR);
-            }
+            int deleted = ClearOrganBiduleProfiles(uid, deleteFiles);
+            if (deleteFiles && deleted < static_cast<int>(files.size()))
+                MessageBoxW(hWnd, L"Some profile files could not be deleted (in use?).", title, MB_OK | MB_ICONWARNING);
+            RefreshHauptwerkAudioAssignmentsUI();
+            ListView_SetItemState(g_hauptwerkOrganListHwnd, selectedOrgan, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
             return 0;
         }
         if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == kHauptwerkResetStopsButtonId)

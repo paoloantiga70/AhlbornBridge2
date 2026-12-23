@@ -32,8 +32,11 @@ WizardStyle=modern
 
 ; Includi i file di build dalla cartella contenente questo .iss. Metti qui l'eseguibile, le DLL e le risorse.
 [Files]
-; Includi tutto il contenuto della cartella di build (se metti lo .iss in quella cartella)
-Source: "*"; DestDir: "{app}"; Excludes: "*.pdb,*.iss,Output\*,Output,\Bidule_profiles"; Flags: ignoreversion recursesubdirs createallsubdirs
+; Includi tutto il contenuto della cartella di build (se metti lo .iss in quella cartella).
+; Esclusi gli artefatti non usati dal runtime: plugin Stream Deck (ha il suo installer),
+; DLL MIDI 2.0 della NuGet (le porte virtuali usano midi.exe di Windows MIDI Services),
+; progetto di test, copie dei blocchi Config_patch e FileLocations (percorsi del PC di build).
+Source: "*"; DestDir: "{app}"; Excludes: "*.pdb,*.iss,*.exp,*.lib,Output\*,Output,\Bidule_profiles,\StreamDeckPlugin,\IR_thumbnails,\Windows.Devices.Midi2.*,\PerformanceTests1.*,\SysFunction*.xml,\Settings.xml,\Config_patch\FileLocations*"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Include ProcessManagerService.exe from a validated compile-time source.
 Source: "{#ServiceExeSource}"; DestDir: "{app}"; DestName: "ProcessManagerService.exe"; Flags: ignoreversion
 ; Changelog — read at runtime to show What's New on first launch after update.
@@ -57,7 +60,8 @@ Source: "Bidule_profiles\Empty.bidule"; DestDir: "{userappdata}\AhlbornBridge2\B
 ; dispositivi (DetectMidiInputInteractive), che poi scrive il vero Settings.xml.
 ; NON si distribuisce un seed con dati reali: conterrebbe dati personali (organi,
 ; percorsi, device) del PC di build e non sarebbe valido su altre macchine.
-Source: "Settings.xml"; DestDir: "{userappdata}\AhlbornBridge2"; Flags: onlyifdoesntexist
+; uninsneveruninstall: alla disinstallazione e' l'utente a decidere se cancellare i propri dati.
+Source: "Settings.xml"; DestDir: "{userappdata}\AhlbornBridge2"; Flags: onlyifdoesntexist uninsneveruninstall
 
 ; Se preferisci specificare file singoli, sostituisci il pattern * con percorsi espliciti
 ; Source: "Release\AhlbornBridge.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -74,6 +78,98 @@ Name: "desktopicon"; Description: "Crea icona sul Desktop"; GroupDescription: "O
 Name: "autostart"; Description: "Avvia AhlbornBridge2 con Windows"; GroupDescription: "Opzioni installazione"
 
 [Code]
+const
+  HauptwerkAppTag = '<RootFolder_HauptwerkApplication>';
+  MidiServicesUrl = 'https://aka.ms/midisrv';
+
+var
+  DeleteUserData: Boolean;
+
+// Same rules as InitHauptwerkPaths: default install folder, or the folder
+// already saved in Settings.xml by a previous installation.
+function IsHauptwerkInstalled(): Boolean;
+var
+  Xml: AnsiString;
+  P: Integer;
+begin
+  Result := DirExists(ExpandConstant('{commonpf64}\Hauptwerk Virtual Pipe Organ'));
+  if Result then
+    Exit;
+
+  if LoadStringFromFile(ExpandConstant('{userappdata}\AhlbornBridge2\Settings.xml'), Xml) then
+  begin
+    P := Pos(HauptwerkAppTag, Xml);
+    if P > 0 then
+    begin
+      Delete(Xml, 1, P + Length(HauptwerkAppTag) - 1);
+      P := Pos('</RootFolder_HauptwerkApplication>', Xml);
+      if P > 1 then
+        Result := DirExists(Trim(Copy(Xml, 1, P - 1)));
+    end;
+  end;
+end;
+
+// Same service names checked by IsMidi2ServiceInstalled.
+function IsMidiServicesInstalled(): Boolean;
+begin
+  Result := RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\MidiSrv2')
+    or RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\WindowsMidiService')
+    or RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\midisrv');
+end;
+
+// The app refuses to start without these prerequisites: stop setup up front.
+function InitializeSetup(): Boolean;
+var
+  HasHauptwerk, HasMidi: Boolean;
+  Missing, Msg: String;
+  ErrorCode: Integer;
+begin
+  Result := True;
+  HasHauptwerk := IsHauptwerkInstalled();
+  HasMidi := IsMidiServicesInstalled();
+  if HasHauptwerk and HasMidi then
+    Exit;
+
+  Missing := '';
+  if not HasHauptwerk then
+    Missing := Missing + '   - Hauptwerk Virtual Pipe Organ' + #13#10;
+  if not HasMidi then
+    Missing := Missing + '   - Windows MIDI Services (' + MidiServicesUrl + ')' + #13#10;
+  Log('Missing prerequisites:' + #13#10 + Missing);
+
+  Msg := 'AhlbornBridge2 richiede i seguenti programmi, non trovati su questo PC:' + #13#10#13#10 +
+    Missing + #13#10 + 'Installarli e poi eseguire di nuovo il setup di AhlbornBridge2.';
+
+  if HasMidi then
+    SuppressibleMsgBox(Msg, mbCriticalError, MB_OK, IDOK)
+  else if SuppressibleMsgBox(Msg + #13#10#13#10 + 'Aprire ora la pagina di download di Windows MIDI Services?',
+    mbCriticalError, MB_YESNO, IDNO) = IDYES then
+    ShellExec('open', MidiServicesUrl, '', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
+
+  Result := False;
+end;
+
+// Ask before removing the user's data; silent uninstalls keep it.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    DeleteUserData := False;
+    if not UninstallSilent then
+      DeleteUserData := MsgBox('Eliminare anche le impostazioni e i profili Bidule degli organi?' + #13#10#13#10 +
+        ExpandConstant('{userappdata}\AhlbornBridge2') + #13#10#13#10 +
+        'Scegliere No per conservarli in caso di reinstallazione.',
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+  end
+  else if (CurUninstallStep = usPostUninstall) and DeleteUserData then
+  begin
+    if DelTree(ExpandConstant('{userappdata}\AhlbornBridge2'), True, True, True) then
+      Log('User data deleted.')
+    else
+      Log('User data could not be fully deleted.');
+  end;
+end;
+
 // Stop any running AhlbornBridge before install so the new files can be copied.
 procedure CurStepChanged(CurStep: TSetupStep);
 var
@@ -129,10 +225,24 @@ Filename: "{app}\AhlbornBridge.exe"; Description: "Avvia AhlbornBridge2"; Flags:
 [InstallDelete]
 ; Vecchia copia (non usata dal runtime) dei profili Bidule nella cartella programma.
 Type: filesandordirs; Name: "{app}\Bidule_profiles"
+; Artefatti di build installati dalle versioni precedenti e non usati dal runtime.
+Type: filesandordirs; Name: "{app}\StreamDeckPlugin"
+Type: filesandordirs; Name: "{app}\IR_thumbnails"
+Type: files; Name: "{app}\Windows.Devices.Midi2.*"
+Type: files; Name: "{app}\PerformanceTests1.*"
+Type: files; Name: "{app}\SysFunction*.xml"
+Type: files; Name: "{app}\Settings.xml"
+Type: files; Name: "{app}\Config_patch\FileLocations*"
+
+[UninstallRun]
+Filename: "taskkill"; Parameters: "/f /im AhlbornBridge.exe"; Flags: runhidden; RunOnceId: "KillBridge"
+Filename: "sc.exe"; Parameters: "stop AhlbornBridgeProcessManager"; Flags: runhidden; RunOnceId: "StopService"
+Filename: "{app}\ProcessManagerService.exe"; Parameters: "--uninstall"; Flags: runhidden; RunOnceId: "RemoveService"
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}\logs"
-Type: filesandordirs; Name: "{userappdata}\AhlbornBridge2"
+; I dati utente in {userappdata}\AhlbornBridge2 vengono cancellati solo se
+; l'utente lo conferma (vedi CurUninstallStepChanged).
 
 ; Note:
 ; - Se l'app richiede Visual C++ Redistributable, includi il controllo o il pacchetto separato.

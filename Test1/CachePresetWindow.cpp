@@ -33,6 +33,7 @@ enum
 	IDC_BTN_REFRESH = 3107,
 	IDC_BTN_CLOSE   = 3108,
 	IDC_STATUS      = 3109,
+	IDC_BTN_DELETE_BIDULE = 3110,
 };
 
 static HWND g_cacheHwnd = nullptr;
@@ -418,6 +419,52 @@ static void DoDeletePreset()
 	}
 }
 
+static void DoDeletePresetBiduleProfile()
+{
+	int organSel = SelectedOrganIndex();
+	if (organSel < 0 || organSel >= static_cast<int>(g_organs.size()))
+		return;
+	int presetNumber = SelectedPresetNumber();
+	if (presetNumber <= 0)
+	{
+		SetStatus(L"Select a preset first.");
+		return;
+	}
+	const std::wstring uid = g_organs[organSel].uniqueOrganId;
+
+	bool hasProfile = false;
+	for (const auto& p : EnumerateCachePresets(uid))
+		if (p.number == presetNumber) { hasProfile = p.hasBiduleProfile; break; }
+	if (!hasProfile)
+	{
+		SetStatus(L"This preset has no Bidule profile.");
+		return;
+	}
+
+	bool current = IsCurrentPreset(uid, presetNumber);
+	if (MessageBoxW(g_cacheHwnd,
+			current ? L"Delete the Bidule profile of the preset in use?\n\n"
+					  L"The cache and organ settings are kept. At the next load the Default template is used "
+					  L"and the profile is saved again when the organ is unloaded."
+					: L"Delete the Bidule profile of the selected preset?\n\n"
+					  L"The cache and organ settings are kept. When the preset is loaded the Default template is used.",
+			L"Delete Bidule profile", MB_ICONWARNING | MB_YESNO) != IDYES)
+		return;
+
+	// Bidule keeps the profile of the loaded preset open and saves it at unload.
+	bool wasLoaded = current && IsOrganCurrentlyLoaded(organSel + 1);
+	if (current && !EnsureOrganUnloaded(organSel + 1, L"Bidule saves the profile of the preset in use when the organ is unloaded."))
+		return;
+
+	if (DeleteCachePresetBiduleProfile(uid, presetNumber))
+		SetStatus(L"Bidule profile deleted.");
+	else
+		SetStatus(L"The Bidule profile could not be deleted.");
+	RefreshPresetList();
+	if (wasLoaded)
+		EnqueueLoadInstalledOrgan(organSel + 1);
+}
+
 static void PopulateOrganCombo()
 {
 	g_organs = LoadInstalledOrganInfos();
@@ -470,6 +517,8 @@ static LRESULT CALLBACK CachePresetWndProc(HWND hWnd, UINT msg, WPARAM wParam, L
 			bx, by, bw, bh, hWnd, (HMENU)IDC_BTN_RENAME, nullptr, nullptr); by += bh + gap;
 		CreateWindowW(L"BUTTON", L"Delete", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
 			bx, by, bw, bh, hWnd, (HMENU)IDC_BTN_DELETE, nullptr, nullptr); by += bh + gap;
+		CreateWindowW(L"BUTTON", L"Delete Bidule profile", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
+			bx, by, bw, bh, hWnd, (HMENU)IDC_BTN_DELETE_BIDULE, nullptr, nullptr); by += bh + gap;
 		CreateWindowW(L"BUTTON", L"Refresh", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
 			bx, by, bw, bh, hWnd, (HMENU)IDC_BTN_REFRESH, nullptr, nullptr); by += bh + gap;
 		CreateWindowW(L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
@@ -492,6 +541,7 @@ static LRESULT CALLBACK CachePresetWndProc(HWND hWnd, UINT msg, WPARAM wParam, L
 		case IDC_BTN_LOAD:    DoLoadPreset();   return 0;
 		case IDC_BTN_RENAME:  DoRenamePreset(); return 0;
 		case IDC_BTN_DELETE:  DoDeletePreset(); return 0;
+		case IDC_BTN_DELETE_BIDULE: DoDeletePresetBiduleProfile(); return 0;
 		case IDC_BTN_REFRESH: PopulateOrganCombo(); RefreshPresetList(); return 0;
 		case IDC_BTN_CLOSE:   DestroyWindow(hWnd); return 0;
 		}

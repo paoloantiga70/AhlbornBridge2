@@ -250,7 +250,9 @@ static bool IsInternalMidiPort(const std::wstring& name)
 	return name == L"AhlbornBridge Virtual Port"
 		|| name == L"AhlbornBridge Virtual Port (B)"
 		|| name == L"Hauptwerk Virtual (A)"
-		|| name == L"Hauptwerk Virtual (B)";
+		|| name == L"Hauptwerk Virtual (B)"
+		|| name == L"Display Port (A)"
+		|| name == L"Display Port (B)";
 }
 
 static bool IsFixedAssignedOutputName(const std::wstring& name)
@@ -487,6 +489,10 @@ static void PopulateInternalBridgePortsView(HWND hLv)
 			role = L"Hauptwerk MIDI Output monitor (A)";
 		else if (name == L"Hauptwerk Virtual (B)")
 			role = L"Hauptwerk MIDI Output monitor (B)";
+		else if (name == L"Display Port (A)")
+			role = L"Hauptwerk display output (A)";
+		else if (name == L"Display Port (B)")
+			role = L"Hauptwerk display monitor (B)";
 		ListView_SetItemText(hLv, idx, 2, const_cast<wchar_t*>(role));
 	}
 }

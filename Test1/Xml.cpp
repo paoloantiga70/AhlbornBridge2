@@ -1140,13 +1140,9 @@ namespace
                 }
                 else
                 {
-                    // Default/fallback: organs with 2 or fewer detected channels (including
-                    // 0 when detection found no matching ranks) are treated as standard
-                    // stereo and routed to VST Link. Only multi-channel organs (>2) use ASIO.
-                    if (numberChannels > 2)
-                        outputDevice = s_cachedAsioDevId;
-                    else
-                        outputDevice = hauptwerkVstLinkDeviceId;
+                    // Default for organs without a saved assignment: always VST Link,
+                    // whatever the channel count. ASIO only if VST Link is not available.
+                    outputDevice = !hauptwerkVstLinkDeviceId.empty() ? hauptwerkVstLinkDeviceId : s_cachedAsioDevId;
                 }
 
 				std::wstring idStr = (id < 10 ? L"0" : L"") + std::to_wstring(id);
@@ -2355,6 +2351,7 @@ bool WriteHauptwerkMidiConfig(const std::vector<std::wstring>& inputNames,
         // prompt the user about "new devices" on first startup.
         // Pair 1: AhlbornBridge Virtual Port / (B)  — bridge ↔ Hauptwerk input
         // Pair 2: Hauptwerk Virtual (A) / (B)        — Hauptwerk output monitor
+        // Pair 3: Display Port (A) / (B)             — Hauptwerk hardware-display SysEx
         struct VirtualPort { std::wstring name; std::wstring typ; std::vector<SeenDevice>* list; };
         std::vector<VirtualPort> toCheck = {
             { L"AhlbornBridge Virtual Port",     L"2", &seenInputs  },
@@ -2365,6 +2362,10 @@ bool WriteHauptwerkMidiConfig(const std::vector<std::wstring>& inputNames,
             { L"Hauptwerk Virtual (A)",           L"3", &seenOutputs },
             { L"Hauptwerk Virtual (B)",           L"2", &seenInputs  },
             { L"Hauptwerk Virtual (B)",           L"3", &seenOutputs },
+            { L"Display Port (A)",                L"2", &seenInputs  },
+            { L"Display Port (A)",                L"3", &seenOutputs },
+            { L"Display Port (B)",                L"2", &seenInputs  },
+            { L"Display Port (B)",                L"3", &seenOutputs },
         };
 
         const std::wstring kPSD = L"<ObjectList ObjectType=\"PreviouslySeenDevice\">";
@@ -2467,6 +2468,10 @@ bool WriteHauptwerkMidiConfig(const std::vector<std::wstring>& inputNames,
     // The bridge monitors the B-side ("Hauptwerk Virtual (B)") and mirrors messages
     // to the physical console output.  Any AhlbornBridge virtual ports are excluded.
     const std::wstring kHWOutput = L"Hauptwerk Virtual (A)";
+    // Fixed hardware-display output: Hauptwerk sends its status SysEx to
+    // "Display Port (A)" and the bridge reads it on "Display Port (B)"
+    // (Stream Deck feedback). Its id is also written to <staoupt> below.
+    const std::wstring kDisplayOutput = L"Display Port (A)";
 
     auto currentEnabledOutputs = extractSectionPortNames(L"EnabledMIDIOutputPort");
     std::vector<std::wstring> mergedOutputs;
@@ -2482,20 +2487,23 @@ bool WriteHauptwerkMidiConfig(const std::vector<std::wstring>& inputNames,
         // directly; the bridge mirrors Hauptwerk Virtual (B) to it instead.
         if (!s_cachedFixedHauptwerkOutput.empty() && name == s_cachedFixedHauptwerkOutput)
             return;
-        // Exclude the Hauptwerk Virtual ports themselves from the appended user outputs.
-        if (name == L"Hauptwerk Virtual (A)" || name == L"Hauptwerk Virtual (B)")
+        // Exclude the fixed virtual ports themselves from the appended user outputs.
+        if (name == L"Hauptwerk Virtual (A)" || name == L"Hauptwerk Virtual (B)"
+            || name == L"Display Port (A)" || name == L"Display Port (B)")
             return;
         if (std::find(mergedOutputs.begin(), mergedOutputs.end(), name) != mergedOutputs.end())
             return;
         mergedOutputs.push_back(name);
     };
 
-    // Always include the Hauptwerk Virtual (A) port as the primary output.
-    // Push directly — appendUniqueOutput filters out Hauptwerk Virtual names
+    // Always include the Hauptwerk Virtual (A) port as the primary output
+    // and Display Port (A) as the second one.
+    // Push directly — appendUniqueOutput filters out these names
     // to prevent duplicates from user-assigned lists, so we bypass it here.
     mergedOutputs.push_back(kHWOutput);
-    printf("[WriteHauptwerkMidiConfig] Hauptwerk output set to virtual port: '%S'\n",
-           kHWOutput.c_str());
+    mergedOutputs.push_back(kDisplayOutput);
+    printf("[WriteHauptwerkMidiConfig] Hauptwerk outputs set to virtual ports: '%S', '%S'\n",
+           kHWOutput.c_str(), kDisplayOutput.c_str());
 
     // Also preserve any additional user-assigned outputs (from the UI config),
     // but do NOT add back the old physical device automatically.
@@ -2552,6 +2560,34 @@ bool WriteHauptwerkMidiConfig(const std::vector<std::wstring>& inputNames,
         printf("[WriteHauptwerkMidiConfig] Warning: EnabledMIDIInputPort not replaced.\n");
     if (!replaceSection(hwXml, L"EnabledMIDIOutputPort", newOutputNodes))
         printf("[WriteHauptwerkMidiConfig] Warning: EnabledMIDIOutputPort not replaced.\n");
+
+    // --- Hauptwerk hardware-display MIDI output (<staoupt>) = Display Port (A) id ---
+    {
+        std::wstring displayId;
+        for (const auto& dev : seenOutputs)
+        {
+            if (dev.name == kDisplayOutput)
+            {
+                displayId = dev.id;
+                break;
+            }
+        }
+
+        const std::wstring kOpen = L"<staoupt>";
+        const std::wstring kClose = L"</staoupt>";
+        size_t tagStart = hwXml.find(kOpen);
+        size_t valueStart = (tagStart == std::wstring::npos) ? std::wstring::npos : tagStart + kOpen.size();
+        size_t valueEnd = (valueStart == std::wstring::npos) ? std::wstring::npos : hwXml.find(kClose, valueStart);
+        if (displayId.empty())
+            printf("[WriteHauptwerkMidiConfig] Warning: '%S' id not found, <staoupt> not updated.\n", kDisplayOutput.c_str());
+        else if (valueEnd == std::wstring::npos)
+            printf("[WriteHauptwerkMidiConfig] Warning: <staoupt> not found in config.\n");
+        else
+        {
+            hwXml.replace(valueStart, valueEnd - valueStart, displayId);
+            printf("[WriteHauptwerkMidiConfig] <staoupt> set to '%S' id=%S\n", kDisplayOutput.c_str(), displayId.c_str());
+        }
+    }
 
     // --- Write back as UTF-8 ---
     int utf8Size = WideCharToMultiByte(CP_UTF8, 0, hwXml.c_str(), -1, nullptr, 0, nullptr, nullptr);
@@ -3535,6 +3571,10 @@ bool LoadCloseSettingsOnDisconnect(bool& enabled)
 
 bool LoadShowDebugConsole(bool& enabled)
 {
+    // Not configured yet (first install / empty Settings.xml): console hidden.
+    // Callers that rewrite Settings.xml then persist 0 instead of their own default.
+    enabled = false;
+
     std::wstring xml;
     if (!TryReadSettingsXml(xml))
     {
@@ -7069,6 +7109,149 @@ bool DeleteCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std:
     return true;
 }
 
+namespace
+{
+    bool SameFilePath(const std::wstring& a, const std::wstring& b)
+    {
+        return _wcsicmp(a.c_str(), b.c_str()) == 0;
+    }
+
+    // "<organ name> (PresetNN).bidule" files of the organ in the profiles folder.
+    std::vector<std::wstring> FindPresetBiduleProfiles(const std::wstring& uniqueOrganId)
+    {
+        std::vector<std::wstring> out;
+        const std::wstring sample = BuildPresetBiduleFileName(uniqueOrganId, 1);
+        const std::wstring sampleSuffix = L" (Preset01).bidule";
+        if (sample.size() <= sampleSuffix.size())
+            return out;
+        const std::wstring prefix = sample.substr(0, sample.size() - sampleSuffix.size()) + L" (Preset";
+        const std::wstring suffix = L").bidule";
+        const std::wstring dir = GetBiduleProfilesDirPath();
+
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((dir + L"\\" + prefix + L"*" + suffix).c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE)
+            return out;
+        do
+        {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            std::wstring name = fd.cFileName;
+            if (name.size() <= prefix.size() + suffix.size() ||
+                _wcsnicmp(name.c_str(), prefix.c_str(), prefix.size()) != 0 ||
+                _wcsicmp(name.c_str() + name.size() - suffix.size(), suffix.c_str()) != 0)
+                continue;
+            std::wstring digits = name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+            if (digits.find_first_not_of(L"0123456789") != std::wstring::npos)
+                continue;
+            out.push_back(dir + L"\\" + name);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        return out;
+    }
+}
+
+std::vector<std::wstring> ListOrganBiduleProfileFiles(const std::wstring& uniqueOrganId)
+{
+    std::vector<std::wstring> files;
+    std::wstring active = ResolveActiveBiduleProfilePath(uniqueOrganId);
+    if (!active.empty() && !IsDefaultBiduleProfilePath(active) && CachePresetFileExists(active))
+        files.push_back(active);
+    for (const auto& f : FindPresetBiduleProfiles(uniqueOrganId))
+        if (std::none_of(files.begin(), files.end(), [&](const std::wstring& x) { return SameFilePath(x, f); }))
+            files.push_back(f);
+    return files;
+}
+
+bool ReconcileOrganBiduleProfiles(const std::wstring& uniqueOrganId)
+{
+    if (uniqueOrganId.empty())
+        return false;
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+    InstalledOrganInfo organ;
+    if (!FindInstalledOrganByUid(uniqueOrganId, organ))
+        return false;
+
+    bool changed = false;
+    std::wstring active = ResolveActiveBiduleProfilePath(uniqueOrganId);
+    // Absolute paths of an older install are migrated at load, so the copy in the
+    // current profiles folder counts too.
+    if (!active.empty() && !CachePresetFileExists(active) &&
+        !CachePresetFileExists(GetBiduleProfilesDirPath() + L"\\" + FileNameOfPath(active)))
+    {
+        printf("[Bidule] Organ %S: profile '%S' no longer exists; association cleared.\n",
+               uniqueOrganId.c_str(), FileNameOfPath(active).c_str());
+        MoveGainMemorySection(FileNameOfPath(active), std::wstring());
+        SaveInstalledOrganBiduleProfile(uniqueOrganId, L"");
+        changed = true;
+    }
+
+    // Parked presets still listing a deleted profile.
+    PresetMetaMap all = ParseAllPresetMeta();
+    auto it = all.find(NormalizeOrganKey(uniqueOrganId));
+    if (it != all.end())
+    {
+        for (const auto& [n, m] : it->second.presets)
+        {
+            if (n == it->second.current || m.bidule.empty())
+                continue;
+            std::wstring name = FileNameOfPath(m.bidule);
+            if (!CachePresetFileExists(GetBiduleProfilesDirPath() + L"\\" + name))
+            {
+                printf("[Bidule] Organ %S: Preset%02d profile '%S' no longer exists; entry cleared.\n",
+                       uniqueOrganId.c_str(), n, name.c_str());
+                MoveGainMemorySection(name, std::wstring());
+                changed = true;
+            }
+        }
+        if (changed)
+            SerializeAndPersistPresetMeta(all);
+    }
+    return changed;
+}
+
+int ClearOrganBiduleProfiles(const std::wstring& uniqueOrganId, bool deleteFiles)
+{
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+    int deleted = 0;
+    if (deleteFiles)
+    {
+        for (const auto& f : ListOrganBiduleProfileFiles(uniqueOrganId))
+        {
+            DeleteBiduleProfile(f);
+            if (CachePresetFileExists(f))
+                printf("[Bidule] Could not delete '%S' (error %lu).\n", f.c_str(), GetLastError());
+            else
+                ++deleted;
+        }
+    }
+    SaveInstalledOrganBiduleProfile(uniqueOrganId, L"");
+    SerializeAndPersistPresetMeta(ParseAllPresetMeta());
+    printf("[Bidule] Organ %S: Bidule profiles cleared (%d file(s) deleted).\n", uniqueOrganId.c_str(), deleted);
+    return deleted;
+}
+
+bool DeleteCachePresetBiduleProfile(const std::wstring& uniqueOrganId, int presetNumber)
+{
+    std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+    PresetMetaMap all = ParseAllPresetMeta();
+    int cur = EnsureCurrentPreset(uniqueOrganId, all);
+    std::wstring profile = (presetNumber == cur) ? ResolveActiveBiduleProfilePath(uniqueOrganId)
+                                                 : GetPresetBiduleProfilePath(uniqueOrganId, presetNumber);
+    bool deleted = false;
+    if (!profile.empty() && !IsDefaultBiduleProfilePath(profile) && CachePresetFileExists(profile))
+    {
+        DeleteBiduleProfile(profile);
+        deleted = !CachePresetFileExists(profile);
+    }
+    if (presetNumber == cur)
+        SaveInstalledOrganBiduleProfile(uniqueOrganId, L"");
+    SerializeAndPersistPresetMeta(all);
+    printf("[Bidule] Organ %S: Preset%02d Bidule profile %s.\n", uniqueOrganId.c_str(), presetNumber,
+           deleted ? "deleted" : "not found");
+    return deleted;
+}
+
 bool RenameCachePreset(const std::wstring& uniqueOrganId, int presetNumber, const std::wstring& newName)
 {
     std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
@@ -7158,7 +7341,9 @@ std::wstring LoadPrimaryHauptwerkOutputName()
             && name != L"AhlbornBridge Virtual Port"
             && name != L"AhlbornBridge Virtual Port (B)"
             && name != L"Hauptwerk Virtual (A)"
-            && name != L"Hauptwerk Virtual (B)")
+            && name != L"Hauptwerk Virtual (B)"
+            && name != L"Display Port (A)"
+            && name != L"Display Port (B)")
             return name;
 
         pos = oEnd + 4;

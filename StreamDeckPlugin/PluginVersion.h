@@ -8,8 +8,8 @@
 // ---------------------------------------------------------------
 #define PLUGIN_VERSION_MAJOR 1
 #define PLUGIN_VERSION_MINOR 4
-#define PLUGIN_VERSION_PATCH 345
-#define PLUGIN_VERSION "1.4.345"
+#define PLUGIN_VERSION_PATCH 348
+#define PLUGIN_VERSION "1.4.348"
 
 // GitHub repository for auto-update checks.
 // Change these to match your GitHub repository.

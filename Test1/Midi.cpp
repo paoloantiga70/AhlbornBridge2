@@ -2274,6 +2274,8 @@ namespace
 					NotifyStreamDeckOrganState(loadedInstalledOrganIndex);
 					if (loadedInstalledOrganIndex > 0 && ShouldUseBiduleForInstalledOrgan(loadedInstalledOrganIndex))
 					{
+						// Profiles deleted by hand: fall back to the Default template.
+						ReconcileOrganBiduleProfiles(GetInstalledOrganUniqueId(loadedInstalledOrganIndex));
 						std::wstring biduleProfilePath;
 						std::vector<InstalledOrganInfo> organInfos = LoadInstalledOrganInfos();
 						if (loadedInstalledOrganIndex <= static_cast<int>(organInfos.size()))

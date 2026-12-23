@@ -86,13 +86,11 @@ if (FAILED(hr))
 	// Apply saved console visibility setting.
 	{
 		bool showConsole = false;
-		if (LoadShowDebugConsole(showConsole))
+		LoadShowDebugConsole(showConsole);
+		HWND hConsoleWnd = GetConsoleWindow();
+		if (hConsoleWnd)
 		{
-			HWND hConsoleWnd = GetConsoleWindow();
-			if (hConsoleWnd)
-			{
-				ShowWindow(hConsoleWnd, showConsole ? SW_SHOW : SW_HIDE);
-			}
+			ShowWindow(hConsoleWnd, showConsole ? SW_SHOW : SW_HIDE);
 		}
 	}
 //#endif

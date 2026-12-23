@@ -60,14 +60,16 @@ le chiese (riverberi) e i livelli audio direttamente dallo Stream Deck.</p>
 <h3>Requisiti</h3>
 <ul>
   <li>Hauptwerk installato.</li>
+  <li>Windows MIDI Services (<a href="https://aka.ms/midisrv">aka.ms/midisrv</a>), usato per le porte MIDI virtuali.</li>
   <li>Plogue Bidule (viene rilevato automaticamente; se non viene trovato, si può indicare il percorso nella scheda <b>Bidule</b> di Settings).</li>
   <li>Applicazione Elgato Stream Deck, se si usa lo Stream Deck (consigliato: Stream Deck + XL).</li>
 </ul>
 <h3>Installazione</h3>
 <ol>
-  <li>Eseguire <b>AhlbornBridge2_Setup.exe</b>. Durante l'installazione si può scegliere di creare l'icona sul Desktop e di avviare AhlbornBridge2 con Windows.</li>
+  <li>Eseguire <b>AhlbornBridge2_Setup.exe</b>. Il setup verifica che Hauptwerk e Windows MIDI Services siano installati e si interrompe se mancano. Durante l'installazione si può scegliere di creare l'icona sul Desktop e di avviare AhlbornBridge2 con Windows.</li>
   <li>Eseguire l'installer del plugin Stream Deck (<b>AhlbornBridgeSD</b>). Lo Stream Deck si riavvia da solo.</li>
 </ol>
+<p>Alla disinstallazione viene chiesto se eliminare anche impostazioni e profili Bidule degli organi (cartella <code>%APPDATA%\AhlbornBridge2</code>). Rispondendo <b>No</b> restano disponibili per una successiva reinstallazione.</p>
 <h3>Primo avvio</h3>
 <ol>
   <li>Parte la procedura guidata di rilevamento MIDI: seguire le istruzioni per far riconoscere la consolle.</li>
@@ -120,6 +122,15 @@ Durante l'avvio di Hauptwerk e il caricamento dell'organo l'icona si anima. <b>C
   <tr><td>Console MIDI</td><td>Monitor dei messaggi MIDI della consolle.</td></tr>
   <tr><td>About</td><td>Versione e informazioni sul progetto.</td></tr>
 </table>
+<h3>Profili Bidule</h3>
+<p>Ogni preset di un organo ha il suo profilo Bidule (<i>Organo (PresetNN).bidule</i>), salvato automaticamente allo scarico.</p>
+<ul>
+  <li><b>Clear Bidule Profiles…</b> (organo selezionato, non caricato): elenca tutti i profili dell'organo;
+      <b>Sì</b> li cancella tutti (con backup e guadagni memorizzati), <b>No</b> rimuove solo l'associazione.</li>
+  <li><b>Delete Bidule profile</b> nella finestra <b>Cache Presets</b>: cancella solo il profilo del preset selezionato, lasciando cache e impostazioni.</li>
+  <li>Se un profilo viene cancellato a mano dalla cartella, al caricamento successivo (o all'apertura di Settings) l'associazione viene
+      rimossa: l'organo riparte dal template Default e il profilo viene salvato di nuovo allo scarico.</li>
+</ul>
 
 <h2 id="midi">6. Assegnazione dispositivi MIDI</h2>
 <ul>

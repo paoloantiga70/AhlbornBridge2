@@ -158,6 +158,16 @@ bool SwitchToCachePreset(const std::wstring& uniqueOrganId, int presetNumber, st
                          std::wstring& warningMessage);
 // Deletes all files of a parked preset (the preset in use cannot be deleted).
 bool DeleteCachePreset(const std::wstring& uniqueOrganId, int presetNumber, std::wstring& errorMessage);
+// Bidule profile files of the organ: the associated one and every "(PresetNN)" one.
+std::vector<std::wstring> ListOrganBiduleProfileFiles(const std::wstring& uniqueOrganId);
+// Drops associations and gain memory of Bidule profiles deleted outside the bridge,
+// so the organ falls back to the Default template. Returns true when anything changed.
+bool ReconcileOrganBiduleProfiles(const std::wstring& uniqueOrganId);
+// Clears the organ's Bidule association; with deleteFiles it also deletes every
+// profile file of the organ (with backups and gain memory). Returns files deleted.
+int ClearOrganBiduleProfiles(const std::wstring& uniqueOrganId, bool deleteFiles);
+// Deletes only the Bidule profile of one preset, keeping its Hauptwerk files.
+bool DeleteCachePresetBiduleProfile(const std::wstring& uniqueOrganId, int presetNumber);
 bool RenameCachePreset(const std::wstring& uniqueOrganId, int presetNumber, const std::wstring& newName);
 
 // ---------- Rank audio settings (<ObjectList ObjectType="AudioOutputRankMapping">) ----------
