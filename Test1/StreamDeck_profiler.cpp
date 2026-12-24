@@ -5,6 +5,7 @@
 #include "Hauptwerk.h"
 
 #include <algorithm>
+#include <mutex>
 #include <tlhelp32.h>
 #include <mmsystem.h>
 #pragma comment(lib, "winmm.lib")
@@ -668,9 +669,20 @@ std::string BuildDeviceManifest(const std::string& profileName,
 // Reads all <Organ id="...">...</Organ> nodes from <InstalledOrgans> in Settings.xml
 std::vector<OrganInfo> LoadInstalledOrgans(const std::string& xmlPath)
 {
-    std::ifstream f(xmlPath);
-    if (!f.is_open()) { std::cerr << "Cannot open: " << xmlPath << "\n"; return {}; }
-    std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    // Settings.xml is rewritten in place by other threads: a read in the middle
+    // of a rewrite sees an empty or truncated file, so read again.
+    std::string content;
+    for (int attempt = 0; attempt < 10; ++attempt)
+    {
+        if (attempt > 0)
+            Sleep(300);
+        std::ifstream f(xmlPath);
+        if (!f.is_open()) continue;
+        content.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (content.find("</InstalledOrgans>") != std::string::npos)
+            break;
+    }
+    if (content.empty()) { std::cerr << "Cannot read: " << xmlPath << "\n"; return {}; }
 
     size_t start = content.find("<InstalledOrgans>");
     size_t end = content.find("</InstalledOrgans>", start);
@@ -1130,10 +1142,27 @@ bool CreateStreamDeckProfileFromSettings()
         keys[i] = key;
     }
 
+    // The rest of the last page gets spare organ keys (organIndex beyond the list), which
+    // the plugin shows blank until an organ is installed. Adding or removing organs then
+    // only needs a new profile (and a Stream Deck restart) when a page fills up.
+    auto padOrganSlots = [&](std::map<int, KeyAction>& target, int keysPerPage) {
+        const int count = static_cast<int>(organs.size());
+        const int capacity = ((count + keysPerPage - 1) / keysPerPage) * keysPerPage;
+        for (int i = count; i < capacity; ++i)
+        {
+            KeyAction spare = keyTemplate;
+            spare.organIndex = i + 1;
+            spare.title.clear();
+            spare.imagePath.clear();
+            spare.imagePathOn.clear();
+            target[i] = spare;
+        }
+    };
+
     // Stream Deck +XL (9x4): only the plugin-bundled "AhlbornBridge XL" package
     // is generated; Stream Deck imports it. No bridge-owned copy in ProfilesV3.
-    // Free positions get a Logo Tile key so the plugin can draw the full logo
-    // across the 36 keys while the console is off.
+    // The spare organ keys also draw the full logo across the 36 keys while the
+    // console is off.
     std::wstring rootPath = GetProfilesRootPath();
     if (!rootPath.empty())
     {
@@ -1141,20 +1170,13 @@ bool CreateStreamDeckProfileFromSettings()
         {
             if (DeviceTypeFromModel(d.model) != 5) continue;
             std::map<int, KeyAction> xlKeys = keys;
-            for (int i = 0; i < 36; ++i)
-            {
-                if (xlKeys.count(i)) continue;
-                KeyAction tile;
-                tile.actionUUID = "com.ahlbornbridge.tile";
-                tile.titleAlignment = "middle";
-                tile.titleColor = "#ffffff";
-                xlKeys[i] = tile;
-            }
+            padOrganSlots(xlKeys, GetKeysPerPage(5));
             CreateStreamDeckPluginProfile("AhlbornBridge XL", xlKeys, 5);
             break;
         }
     }
 
+    padOrganSlots(keys, GetKeysPerPage(3));
     return CreateStreamDeckPluginProfile("AhlbornBridge", keys);
 }
 
@@ -1687,7 +1709,19 @@ static bool InstallPluginProfilePackage(const std::wstring& rootPath, const std:
         std::cerr << "InstallPluginProfilePackage: script exited with code " << exitCode << "\n";
         return false;
     }
-    return IsPlusXLPluginProfileInstalled(rootPath, name);
+    // Any device: the "AhlbornBridge" package targets the non-+XL device.
+    const std::string byPlugin = std::string("\"InstalledByPluginUUID\":\"") + kSdPluginUuid + "\"";
+    const std::string preName = "\"PreconfiguredName\":\"" + name + "\"";
+    for (const auto& entry : fs::directory_iterator(rootPath, ec))
+    {
+        if (!entry.is_directory() || entry.path().extension() != L".sdProfile") continue;
+        std::ifstream f(entry.path() / "manifest.json");
+        if (!f.is_open()) continue;
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (content.find(byPlugin) != std::string::npos && content.find(preName) != std::string::npos)
+            return true;
+    }
+    return false;
 }
 
 // Installs the +XL plugin profiles whose package exists but that Stream Deck
@@ -1823,7 +1857,143 @@ bool EnsureStreamDeckProfilesInstalled()
     if (hasPlusXL)
         EnsurePlusXLPluginProfilesInstalled(rootPath);
 
+    // Organs added or removed while the bridge was closed.
+    SyncStreamDeckOrganProfiles();
+
     return allOk;
+}
+
+// Organ indexes (1-based, sorted) of the "Load Organ" keys in an installed
+// profile, skipping "current organ" keys.
+static std::vector<int> ReadProfileOrganKeyIndexes(const fs::path& profileFolder)
+{
+    std::vector<int> indexes;
+    const std::string uuidKey = "\"UUID\":\"com.ahlbornbridge.organ.load\"";
+    std::error_code ec;
+    for (const auto& entry : fs::recursive_directory_iterator(profileFolder / "Profiles", ec))
+    {
+        if (!entry.is_regular_file() || entry.path().filename() != L"manifest.json") continue;
+        std::ifstream f(entry.path());
+        if (!f.is_open()) continue;
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        size_t pos = 0;
+        while ((pos = content.find(uuidKey, pos)) != std::string::npos)
+        {
+            size_t actionStart = content.rfind("\"ActionID\"", pos);
+            if (actionStart != std::string::npos)
+            {
+                std::string action = content.substr(actionStart, pos - actionStart);
+                size_t ip = action.find("\"organIndex\":");
+                if (ip != std::string::npos && action.find("\"currentOrgan\":true") == std::string::npos)
+                {
+                    int idx = atoi(action.c_str() + ip + 13);
+                    if (idx > 0)
+                        indexes.push_back(idx);
+                }
+            }
+            pos += uuidKey.size();
+        }
+    }
+    std::sort(indexes.begin(), indexes.end());
+    return indexes;
+}
+
+bool SyncStreamDeckOrganProfiles(bool force)
+{
+    static std::mutex s_syncMutex;
+    std::lock_guard<std::mutex> lock(s_syncMutex);
+
+    std::wstring rootPath = GetProfilesRootPath();
+    if (rootPath.empty() || !fs::exists(rootPath))
+        return false;
+
+    wchar_t appData[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData)))
+        return false;
+    std::wstring settingsW = std::wstring(appData) + L"\\AhlbornBridge2\\Settings.xml";
+    std::vector<OrganInfo> organs = LoadInstalledOrgans(std::string(settingsW.begin(), settingsW.end()));
+    if (organs.empty())
+    {
+        printf("[ProfileSync] No organ list in Settings.xml, profiles not checked.\n");
+        return false;
+    }
+
+    const int organCount = static_cast<int>(organs.size());
+
+    // Plugin-installed organ profiles without a key for every installed organ. Keys
+    // beyond the organ count are spare slots the plugin shows blank, so they are fine.
+    const std::string byPlugin = std::string("\"InstalledByPluginUUID\":\"") + kSdPluginUuid + "\"";
+    std::vector<std::pair<std::string, fs::path>> stale;
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator(rootPath, ec))
+    {
+        if (!entry.is_directory() || entry.path().extension() != L".sdProfile") continue;
+        std::ifstream f(entry.path() / "manifest.json");
+        if (!f.is_open()) continue;
+        std::string content((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        f.close();
+        if (content.find(byPlugin) == std::string::npos) continue;
+        for (const char* n : { "AhlbornBridge", "AhlbornBridge XL" })
+        {
+            if (content.find(std::string("\"PreconfiguredName\":\"") + n + "\"") == std::string::npos) continue;
+            std::vector<int> found = ReadProfileOrganKeyIndexes(entry.path());
+            bool coversAll = static_cast<int>(found.size()) >= organCount;
+            for (int i = 0; coversAll && i < organCount; ++i)
+                coversAll = (found[i] == i + 1);
+            if (force || !coversAll)
+            {
+                printf("[ProfileSync] '%s' has %zu organ key(s), %d organ(s) installed: regenerating.\n",
+                    n, found.size(), organCount);
+                stale.emplace_back(n, entry.path());
+            }
+            else
+            {
+                printf("[ProfileSync] '%s': %zu organ key(s) cover the %d installed organ(s), no restart needed.\n",
+                    n, found.size(), organCount);
+            }
+            break;
+        }
+    }
+    if (stale.empty())
+        return false;
+
+    bool wasRunning = StopStreamDeckProcesses();
+
+    // Remove the old packages first, so only freshly generated ones are installed
+    // (the call fails as a whole if one target device is missing).
+    const std::wstring pluginDir = std::wstring(appData)
+        + L"\\Elgato\\StreamDeck\\Plugins\\com.ahlbornbridge.organ.sdPlugin\\";
+    for (const auto& item : stale)
+    {
+        std::error_code rec;
+        fs::remove(pluginDir + std::wstring(item.first.begin(), item.first.end()) + L".streamDeckProfile", rec);
+    }
+    if (!CreateStreamDeckProfileFromSettings())
+        printf("[ProfileSync] Some organ profile packages could not be regenerated.\n");
+
+    bool anyInstalled = false;
+    for (const auto& [name, folder] : stale)
+    {
+        std::wstring pkg = pluginDir + std::wstring(name.begin(), name.end()) + L".streamDeckProfile";
+        if (!fs::exists(pkg, ec))
+        {
+            printf("[ProfileSync] Package for '%s' not generated; profile left as is.\n", name.c_str());
+            continue;
+        }
+        std::error_code rec;
+        fs::remove_all(folder, rec);
+        if (InstallPluginProfilePackage(rootPath, pkg, name))
+        {
+            anyInstalled = true;
+            printf("[ProfileSync] Profile '%s' reinstalled for %d organ(s).\n", name.c_str(), organCount);
+        }
+        else
+            printf("[ProfileSync] Failed to reinstall profile '%s'.\n", name.c_str());
+    }
+
+    if (wasRunning)
+        LaunchStreamDeckApp();
+    return anyInstalled;
 }
 
 

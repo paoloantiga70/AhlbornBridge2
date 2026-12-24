@@ -166,6 +166,10 @@ bool ReconcileOrganBiduleProfiles(const std::wstring& uniqueOrganId);
 // Clears the organ's Bidule association; with deleteFiles it also deletes every
 // profile file of the organ (with backups and gain memory). Returns files deleted.
 int ClearOrganBiduleProfiles(const std::wstring& uniqueOrganId, bool deleteFiles);
+// Finds the files left by organs no longer installed in Hauptwerk (settings, presets and
+// caches of every Hauptwerk configuration, Config_patch backups, Bidule preset profiles)
+// and deletes them after confirmation, with their presets and patch records in Settings.xml.
+void CleanUpUninstalledOrganFiles(HWND owner);
 // Deletes only the Bidule profile of one preset, keeping its Hauptwerk files.
 bool DeleteCachePresetBiduleProfile(const std::wstring& uniqueOrganId, int presetNumber);
 bool RenameCachePreset(const std::wstring& uniqueOrganId, int presetNumber, const std::wstring& newName);
@@ -380,3 +384,7 @@ bool EnsureOrganSwitchOutputDevices(const std::wstring& uniqueOrganId);
 // "AhlbornBridge Virtual Port (B)". Without those files only the 12 combination nodes
 // (<a> 541..550, 581, 613) are enforced. Patched organs are recorded in <Options><OrganConfigPatch>.
 bool EnsureOrganSysFunctionSwitchInputs(const std::wstring& uniqueOrganId);
+
+// Dry run of EnsureOrganSysFunctionSwitchInputs: true when the organ's settings file is still
+// missing or does not contain the patched nodes yet (nothing is written).
+bool IsOrganSysFunctionPatchPending(const std::wstring& uniqueOrganId);

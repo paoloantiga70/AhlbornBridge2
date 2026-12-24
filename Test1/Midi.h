@@ -143,6 +143,9 @@ extern std::atomic<int> g_currentLoadedInstalledOrganIndex;
 extern std::atomic<int> g_streamDeckLoadingInstalledOrganIndex;
 extern std::atomic<int> g_streamDeckLoadingProgress;
 extern std::atomic<bool> g_streamDeckBiduleSplashActive;
+// Tick at which a one-time reload to apply the Config_patch was started (0 = none):
+// shown on the Stream Deck as the reason of the reload.
+extern std::atomic<unsigned long long> g_configPatchReloadSince;
 // Audio level clipping from Hauptwerk display SysEx: 0 green, 1 orange, 2 red (clipping).
 extern std::atomic<int> g_hwAudioLevelClipping;
 extern std::atomic<int> g_hwMasterDbTenths;

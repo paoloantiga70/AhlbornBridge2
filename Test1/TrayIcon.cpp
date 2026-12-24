@@ -1748,7 +1748,9 @@ LRESULT CALLBACK SettingsWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
             system("taskkill /f /im StreamDeck.exe >nul 2>&1");
             Sleep(2000);
 
-            bool ok = CreateStreamDeckProfileFromSettings();
+            // Installed profiles are reinstalled from the regenerated packages;
+            // without one, only the packages are created (Stream Deck imports them).
+            bool ok = SyncStreamDeckOrganProfiles(true) || CreateStreamDeckProfileFromSettings();
 
             // Restart Stream Deck to pick up the new/updated profile
             Sleep(1000);
@@ -3047,6 +3049,7 @@ void ShowTrayMenu(HWND hWnd, POINT pt)
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_SETTINGS, L"Settings");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_SETTINGS_HAUPTWERK, L"Settings: Hauptwerk");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_MIDI_ASSIGN, L"Assign MIDI devices\u2026");
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_CLEANUP_ORGANS, L"Clean up uninstalled organs\u2026");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(hMenu, MF_STRING | (g_activeSensingEnabled.load() ? MF_CHECKED : MF_UNCHECKED),
         ID_TRAY_TOGGLE_ACTIVE_SENSING, L"Active Sensing sender");
@@ -3154,6 +3157,9 @@ LRESULT CALLBACK TrayIconWndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM 
 			return 0;
 		case ID_TRAY_UPDATE:
 			CheckForUpdateInteractive(hWnd);
+			return 0;
+		case ID_TRAY_CLEANUP_ORGANS:
+			CleanUpUninstalledOrganFiles(hWnd);
 			return 0;
 		case ID_TRAY_QUICK_GUIDE:
 		{

@@ -164,6 +164,12 @@ bool CreateStreamDeckOrganLoadedProfile();
 // automatically. Returns true if all required profiles exist afterwards.
 bool EnsureStreamDeckProfilesInstalled();
 
+// Regenerates and reinstalls the plugin-installed "AhlbornBridge" / "AhlbornBridge XL"
+// profiles when their organ keys no longer match the installed organs (one key per
+// organ). Stream Deck is stopped meanwhile and restarted if it was running.
+// Returns true if any profile was regenerated. force: reinstall them even if the keys match.
+bool SyncStreamDeckOrganProfiles(bool force = false);
+
 // Builds the profile structure and packages it as a plugin-bundled
 // <profileName>.streamDeckProfile inside the installed plugin folder. This is
 // the only profile format the Stream Deck switchToProfile API can activate.

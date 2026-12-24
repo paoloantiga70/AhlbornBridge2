@@ -86,6 +86,10 @@ le chiese (riverberi) e i livelli audio direttamente dallo Stream Deck.</p>
   <li>Per scaricare l'organo, tenere premuto il suo tasto sullo Stream Deck per 1 secondo.
       Le impostazioni audio dell'organo (profilo Bidule, guadagni, EQ) vengono salvate automaticamente e ripristinate al caricamento successivo.</li>
 </ol>
+<p>Al primo caricamento di un organo appena installato Hauptwerk mostra la procedura guidata di configurazione: confermarla (Invio).
+   Solo dopo la conferma AhlbornBridge2 scarica e ricarica l'organo una volta, per applicare la configurazione MIDI della consolle (Config_patch).
+   Durante questo ricaricamento compare un avviso dall'icona di AhlbornBridge2, il tasto dell'organo mostra <b>CONFIGURING</b> e il display dello
+   Stream Deck + XL ne spiega il motivo. Al termine l'organo appena installato diventa l'ultimo organo caricato.</p>
 
 <h2 id="tray">4. Icona nella barra di sistema</h2>
 <p><b>Clic</b> o <b>doppio clic</b> sull'icona: avvia Hauptwerk o lo porta in primo piano.
@@ -95,6 +99,7 @@ Durante l'avvio di Hauptwerk e il caricamento dell'organo l'icona si anima. <b>C
   <tr><td>Settings</td><td>Apre la finestra delle impostazioni.</td></tr>
   <tr><td>Settings: Hauptwerk</td><td>Apre direttamente la scheda Hauptwerk.</td></tr>
   <tr><td>Assign MIDI devices…</td><td>Assegnazione dei dispositivi MIDI di ingresso e uscita (<a href="#midi">sezione 6</a>).</td></tr>
+  <tr><td>Clean up uninstalled organs…</td><td>Cerca i file rimasti da organi non più installati (impostazioni, preset, cache, combinazioni, profili Bidule) e li cancella dopo conferma.</td></tr>
   <tr><td>Active Sensing sender</td><td>Attiva/disattiva la simulazione dell'accensione della consolle.</td></tr>
   <tr><td>Bidule: Show/Hide</td><td>Mostra o nasconde la finestra di Bidule (visibile solo se Bidule è in esecuzione).</td></tr>
   <tr><td>Quick Guide</td><td>Apre questa guida.</td></tr>
@@ -130,6 +135,13 @@ Durante l'avvio di Hauptwerk e il caricamento dell'organo l'icona si anima. <b>C
   <li><b>Delete Bidule profile</b> nella finestra <b>Cache Presets</b>: cancella solo il profilo del preset selezionato, lasciando cache e impostazioni.</li>
   <li>Se un profilo viene cancellato a mano dalla cartella, al caricamento successivo (o all'apertura di Settings) l'associazione viene
       rimossa: l'organo riparte dal template Default e il profilo viene salvato di nuovo allo scarico.</li>
+  <li>Quando un organo viene disinstallato da Hauptwerk (anche ad applicazione chiusa), Hauptwerk lascia su disco i suoi file: viene chiesto se eliminarli tutti.
+      L'elenco comprende impostazioni e preset (<i>Config*-OrganSettings\OrganIDnnnnnn*</i>), cache (<i>Config*-OrganCaches</i>),
+      combinazioni (<i>OrganCombinations\OrganIDnnnnnn</i>), backup Config_patch e profili Bidule.
+      <b>Sì</b> li cancella (con preset, backup e guadagni memorizzati in Settings.xml), <b>No</b> li conserva e, se l'organo viene reinstallato,
+      impostazioni, preset e profilo Bidule vengono riutilizzati.</li>
+  <li>Per i file rimasti da organi disinstallati in precedenza usare <b>Clean up uninstalled organs…</b> nel menu dell'icona.
+      Gli organi installati e gli organi personalizzati (<i>CustomOrganDefinitions</i>) non vengono mai toccati.</li>
 </ul>
 
 <h2 id="midi">6. Assegnazione dispositivi MIDI</h2>
@@ -149,6 +161,11 @@ Durante l'avvio di Hauptwerk e il caricamento dell'organo l'icona si anima. <b>C
   <tr><td>OrganLoaded / OrganLoaded XL</td><td>Organo caricato: registri, chiese, livelli audio, manopole Hauptwerk/DSP/EQ.</td></tr>
 </table>
 <p>Le versioni <b>XL</b> vengono usate automaticamente sullo Stream Deck + XL.</p>
+<p>Quando un organo viene installato o disinstallato in Hauptwerk, i tasti organo si aggiornano da soli: i tasti senza organo restano neri.
+   Lo Stream Deck si riavvia solo quando la pagina dei tasti organo è piena e ne serve una nuova.
+   Un organo appena installato viene selezionato e il display mostra i suoi preset (nessuno, finché non viene caricato la prima volta).</p>
+<p>Sullo Stream Deck + XL, con la consolle spenta e nessun organo caricato, i tasti del profilo <b>AhlbornBridge XL</b> compongono il logo
+   dell'applicazione su sfondo scuro; il tasto in alto a destra mostra la versione di AhlbornBridge2.</p>
 <h3>Indicatore di stato</h3>
 <table>
   <tr><th>Colore</th><th>Significato</th></tr>

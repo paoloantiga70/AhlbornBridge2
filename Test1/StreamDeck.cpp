@@ -626,6 +626,8 @@ static std::string BuildStateJson(int loadedIndex)
     int effectiveLoadedIndex = loadingVisible ? 0 : loadedIndex;
     bool vstLink = IsVstLinkEngineForInstalledOrgan(effectiveLoadedIndex);
     bool altiverbUiOpen = g_altiverbUiOpen.load();
+    const unsigned long long patchReloadSince = g_configPatchReloadSince.load();
+    const bool configPatchReload = patchReloadSince != 0 && GetTickCount64() - patchReloadSince < 180000ULL;
 
     return "{\"type\":\"state\",\"loadedIndex\":" + std::to_string(effectiveLoadedIndex) +
            ",\"vstLink\":" + std::string(vstLink ? "true" : "false") +
@@ -636,6 +638,7 @@ static std::string BuildStateJson(int loadedIndex)
            ",\"loadingProgress\":" + std::to_string(loadingProgress) +
            ",\"loadingVisible\":" + std::string(loadingVisible ? "true" : "false") +
            ",\"biduleSplashActive\":" + std::string(biduleSplashActive ? "true" : "false") +
+           ",\"configPatchReload\":" + std::string(configPatchReload ? "true" : "false") +
            ",\"audioClipping\":" + std::to_string(audioClipping) +
            ",\"masterVolume\":" + std::to_string(std::clamp(g_hwMasterVolume.load(), 0, 100)) +
            ",\"masterDbTenths\":" + std::to_string(std::clamp(g_hwMasterDbTenths.load(), -240, 240)) +
@@ -1219,6 +1222,11 @@ void StopStreamDeckPipeServer()
 
 static void UpdateStreamDeckProfileTitles()
 {
+    // Organ count changed: the profiles are rebuilt with one key per organ
+    // (titles included), so there is nothing left to patch.
+    if (SyncStreamDeckOrganProfiles())
+        return;
+
     // 1. Load organ list from Settings.xml
     wchar_t* appDataPath = nullptr;
     if (SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appDataPath) != S_OK)
@@ -1290,8 +1298,9 @@ static void UpdateStreamDeckProfileTitles()
             { searchPos = numEnd; continue; }
 
             auto it = titleMap.find(organIndex);
-            if (it == titleMap.end()) { searchPos = numEnd; continue; }
-            std::string newTitle = it->second;
+            if (organIndex <= 0) { searchPos = numEnd; continue; }
+            // Organ no longer installed: clear the key's title.
+            std::string newTitle = (it != titleMap.end()) ? it->second : std::string();
 
             // Find "States":[ between organIndex and UUID
             std::string statesKey = "\"States\":[";

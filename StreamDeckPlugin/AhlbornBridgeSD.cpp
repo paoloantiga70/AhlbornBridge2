@@ -148,6 +148,10 @@ static bool g_hauptwerkRunning = false;
 static bool g_biduleSplashActive = false;
 // System status panel extras (from the bridge state message).
 static std::string g_bridgeVersion;
+// Copy of g_bridgeVersion for the logo-mode version key (leaf lock, readable
+// while g_buttonsMutex is held).
+static std::mutex g_logoVersionMutex;
+static std::string g_logoVersion;
 static bool g_midiConsoleIn = false;
 static int g_midiHwFeedback = 0;   // 0 closed, 1 open/idle, 2 active
 static bool g_midiVirtualB = false;
@@ -403,6 +407,9 @@ struct SwitchEntry
 };
 static std::mutex g_organsMutex;
 static std::vector<OrganEntry> g_organs;
+// True once the bridge has sent the organ list on the current pipe connection:
+// from then on an organ index missing from g_organs is a removed organ.
+static std::atomic<bool> g_organListReceived{ false };
 static std::mutex g_switchesMutex;
 static std::vector<SwitchEntry> g_switches;
 
@@ -467,6 +474,8 @@ static std::atomic<int> g_realLoadingIndex{ 0 };
 static std::atomic<int> g_realLoadingProgress{ -1 };
 static std::atomic<bool> g_realLoadingVisible{ false };
 static std::atomic<ULONGLONG> g_realLoadingLastTick{ 0 };
+// The bridge is reloading a newly installed organ once to apply its configuration.
+static std::atomic<bool> g_configPatchReloadActive{ false };
 static bool IsOrganLoading(int organIndex, int* progressOut = nullptr);
 static bool IsOrganRequesting(int organIndex);
 static void StartOrganLoadingProgress(int organIndex);
@@ -1191,14 +1200,13 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
     const bool isReadyYellow = isReady && hauptwerkRunning;
     const bool isConnectedIdle = isReady && !hauptwerkRunning;
 
-    const std::string& bgImage = loaded ? g_bgImageOn : g_bgImageOff;
     std::string frameColor = isRequest ? (requestBlinkOn ? "#ffd33d" : "#9a8530") : isLoading ? "#ffd33d" : isAltiverbActive ? "#00e5ff" : isVstLinkLoaded ? "#a371f7" : loaded ? "#39d353" : isOffline ? "#ff4d4f" : isEmpty ? "#7d8590" : isConnectedIdle && consoleConnected ? "#ff7b72" : isConnectedIdle ? "#9aa4b2" : isReadyYellow ? "#ffd33d" : "#58a6ff";
     std::string outerBorderColor = isRequest ? (requestBlinkOn ? (consoleConnected ? "#ff4d4f" : "#ffd33d") : "#7d8590") : isLoading && consoleConnected ? "#ff4d4f" : isLoading ? "#ffd33d" : isAltiverbActive ? "#00e5ff" : loaded ? "#39d353" : isOffline ? "#ff4d4f" : isEmpty ? "#7d8590" : isConnectedIdle && consoleConnected ? "#ff4d4f" : isConnectedIdle ? "#7d8590" : isReadyYellow && consoleConnected ? "#ff4d4f" : isReadyYellow ? "#ffd33d" : "#58a6ff";
     std::string badgeBorderColor = ((loaded || isConnectedIdle) && consoleConnected) ? "#ff4d4f" : outerBorderColor;
-    std::string badgeText = isRequest ? "REQUEST" : isLoading ? "LOADING" : isAltiverbActive ? "ALTIVERB" : isVstLinkLoaded ? "VST LINK" : loaded ? "LOADED" : isOffline ? "OFFLINE" : isEmpty ? "EMPTY" : "READY";
+    std::string badgeText = isRequest ? "REQUEST" : isLoading ? (g_configPatchReloadActive.load() ? "CONFIGURING" : "LOADING") : isAltiverbActive ? "ALTIVERB" : isVstLinkLoaded ? "VST LINK" : loaded ? "LOADED" : isOffline ? "OFFLINE" : isEmpty ? "EMPTY" : "READY";
     std::string badgeFill = isRequest ? (requestBlinkOn ? "#4a3b0a" : "#30363d") : isLoading ? "#4a3b0a" : isAltiverbActive ? "#003b46" : isVstLinkLoaded ? "#2f1a47" : loaded ? "#123c1f" : isOffline ? "#4f1012" : isEmpty ? "#30363d" : isConnectedIdle ? "#2d333b" : isReadyYellow ? "#4a3b0a" : "#0d2d4f";
-    std::string titleColor = isAltiverbActive ? "#00e5ff" : isVstLinkLoaded ? "#a371f7" : loaded ? "#39d353" : isOffline ? "#ffd6d6" : isEmpty ? "#e6edf3" : isConnectedIdle ? "#e6edf3" : isReadyYellow || isLoading || isRequest ? "#fff1b8" : "#ffffff";
-    std::string shadowColor = loaded ? "#0b1f10" : "#111111";
+    std::string titleColor = isOffline ? "#ffd6d6" : (isEmpty || isConnectedIdle) ? "#d0d7de" : "#ffffff";
+    std::string shadowColor = "#000000";
     if (loadingProgress < 0) loadingProgress = 0;
     if (loadingProgress > 100) loadingProgress = 100;
 
@@ -1239,21 +1247,67 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
         frameColor = "#ffffff";
         badgeFill = "#8a6d00";
     }
-    const bool hasPhoto = !bgImage.empty() && !isOffline && !isEmpty && !isConnectedIdle;
+
+    // State palette: accent colour (same meaning as the borders) and the background
+    // gradient tinted with it.
+    struct KeyPalette { const char* accent; const char* top; const char* bottom; };
+    const KeyPalette pal =
+        isLoading || isRequest ? KeyPalette{ "#ffd33d", "#5a470c", "#171204" } :
+        isAltiverbActive       ? KeyPalette{ "#00e5ff", "#00505e", "#00161a" } :
+        isVstLinkLoaded        ? KeyPalette{ "#a371f7", "#45277a", "#120a21" } :
+        loaded                 ? KeyPalette{ "#39d353", "#17692f", "#061b0c" } :
+        isOffline              ? KeyPalette{ "#ff4d4f", "#561719", "#170506" } :
+        isEmpty                ? KeyPalette{ "#7d8590", "#2a3038", "#101317" } :
+        isConnectedIdle        ? KeyPalette{ "#9aa4b2", "#343d49", "#111419" } :
+        isPanelSelected        ? KeyPalette{ "#f2c230", "#7a5f0a", "#1f1803" } :
+        isReadyYellow          ? KeyPalette{ "#ffd33d", "#54430b", "#161104" } :
+                                 KeyPalette{ "#58a6ff", "#1a4373", "#08131f" };
+    const bool dimState = isEmpty || isOffline || isConnectedIdle;
+
+    // Active states get a solid badge in the accent colour with dark text.
+    std::string badgeTextColor = frameColor;
+    if (isPanelSelected)
+    {
+        badgeFill = "#ffd33d";
+        badgeTextColor = "#2b2200";
+    }
+    else if (isReadyYellow && !isHoldVisual && !isRequest && !isLoading)
+    {
+        // Organs not selected on the panel: same yellow, dimmed as if switched off.
+        badgeFill = "#3d3209";
+        badgeTextColor = "#a08a2e";
+    }
+    else if (!isHoldVisual && !dimState && !(isRequest && !requestBlinkOn))
+    {
+        badgeFill = pal.accent;
+        badgeTextColor = "#10130f";
+    }
 
     std::string svg = "<svg width='144' height='144' xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'>";
+    svg += std::string("<defs><linearGradient id='kbg' x1='0' y1='0' x2='0' y2='1'>") +
+           "<stop offset='0' stop-color='" + pal.top + "'/><stop offset='1' stop-color='" + pal.bottom + "'/></linearGradient>"
+           "<linearGradient id='ksheen' x1='0' y1='0' x2='0' y2='1'>"
+           "<stop offset='0' stop-color='#ffffff' stop-opacity='0.16'/><stop offset='1' stop-color='#ffffff' stop-opacity='0'/></linearGradient></defs>";
     svg += "<rect width='144' height='144' rx='14' fill='#0f1115'/>";
+    svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='url(#kbg)'/>";
 
-    if (hasPhoto)
+    // Organ pipe motif along the bottom (front of a case: tallest pipe in the middle).
     {
-        svg += "<image width='144' height='144' preserveAspectRatio='xMidYMid slice' href='data:image/png;base64," + bgImage + "' xlink:href='data:image/png;base64," + bgImage + "' opacity='0.96'/>";
-        svg += "<rect width='144' height='144' rx='14' fill='#000000' fill-opacity='0.18'/>";
+        static const int kPipeHeights[9] = { 20, 27, 34, 41, 48, 41, 34, 27, 20 };
+        const char* pipeOpacity = dimState ? "0.10" : "0.24";
+        for (int i = 0; i < 9; ++i)
+        {
+            const int cx = 20 + i * 13;
+            const int h = kPipeHeights[i];
+            const int top = 134 - h;
+            svg += "<rect x='" + std::to_string(cx - 4) + "' y='" + std::to_string(top) + "' width='9' height='" + std::to_string(h) +
+                   "' rx='2' fill='" + pal.accent + "' fill-opacity='" + pipeOpacity + "'/>";
+            // Pipe mouth.
+            svg += "<rect x='" + std::to_string(cx - 3) + "' y='" + std::to_string(top + h * 2 / 3) +
+                   "' width='7' height='3' fill='#000000' fill-opacity='0.35'/>";
+        }
     }
-    else
-    {
-        std::string bg = loaded ? "#16321d" : isOffline ? "#351012" : isEmpty ? "#20262d" : isConnectedIdle ? "#2d333b" : "#162235";
-        svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='" + bg + "'/>";
-    }
+    svg += "<rect x='4' y='4' width='136' height='64' rx='12' fill='url(#ksheen)'/>";
 
     if (isFillVisual)
     {
@@ -1271,8 +1325,8 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
     svg += "<rect x='4' y='4' width='136' height='136' rx='12' fill='none' stroke='" + outerBorderColor + "' stroke-width='" + (isHoldVisual ? "6" : "3") + "'/>";
     if (isPanelSelected)
         svg += "<rect x='9' y='9' width='126' height='126' rx='9' fill='none' stroke='#f2c230' stroke-width='4'/>";
-    svg += "<rect x='14' y='12' width='116' height='24' rx='8' fill='" + badgeFill + "' stroke='" + badgeBorderColor + "' stroke-width='1.5'/>";
-    svg += "<text x='72' y='29' font-family='Arial' font-size='12' fill='" + frameColor + "' text-anchor='middle' font-weight='bold' letter-spacing='" + (isHold ? "0" : "1") + "'>" + badgeText + "</text>";
+    svg += "<rect x='14' y='12' width='116' height='24' rx='8' fill='" + badgeFill + "' stroke='" + badgeBorderColor + "' stroke-width='" + (badgeBorderColor == "#ff4d4f" && badgeFill != "#0f1115" ? "2.5" : "1.5") + "'/>";
+    svg += "<text x='72' y='29' font-family='Arial' font-size='12' fill='" + badgeTextColor + "' text-anchor='middle' font-weight='bold' letter-spacing='" + (isHold ? "0" : "1") + "'>" + badgeText + "</text>";
     if (isLoading)
     {
         // Large loading percentage in the bottom-left corner.
@@ -1298,11 +1352,11 @@ static std::string BuildButtonSvg(const std::string& title, bool loaded, bool vs
         int totalHeight = (int)lines.size() * lineHeight;
         int startY = 78 - (totalHeight / 2) + fontSize;
 
-        // Dark band behind the name so it stays readable on the photo. The
+        // Soft dark band behind the name so it stays readable over the pipes. The
         // fill visual already darkens the whole key, so it is skipped there.
-        if (hasPhoto && !isFillVisual && !lines.empty())
+        if (!isFillVisual && !lines.empty())
             svg += "<rect x='10' y='" + std::to_string(startY - fontSize - 2) + "' width='124' height='" + std::to_string(totalHeight + 6) +
-                   "' rx='8' fill='#000000' fill-opacity='0.5'/>";
+                   "' rx='8' fill='#000000' fill-opacity='0.30'/>";
 
         for (int i = 0; i < (int)lines.size(); ++i)
         {
@@ -1810,9 +1864,23 @@ static std::string ResolveButtonTitle(int organIndex, const std::string& cachedO
                 return o.name;
         }
     }
+    // Organ no longer installed: never fall back to the name cached in the key.
+    if (g_organListReceived.load())
+        return "Empty";
     if (!cachedOrganName.empty())
         return cachedOrganName;
     return "ORGAN " + std::to_string(organIndex);
+}
+
+static bool IsRemovedOrganIndex(int organIndex)
+{
+    if (organIndex <= 0 || !g_organListReceived.load())
+        return false;
+    std::lock_guard<std::mutex> ol(g_organsMutex);
+    for (const auto& o : g_organs)
+        if (o.index == organIndex)
+            return false;
+    return true;
 }
 
 // ─── Hauptwerk +XL encoder displays (200x100 each) ─────────────────────────
@@ -2547,6 +2615,9 @@ static bool IsPresetPanelVisible()
 static const char* kTileAction = "com.ahlbornbridge.tile";
 static const int kXlCols = 9;
 static const int kXlRows = 4;
+// Logo key that also shows the app version (top-right, plain dark background).
+static const int kVersionKeyCol = kXlCols - 1;
+static const int kVersionKeyRow = 0;
 
 static std::mutex g_logoTilesMutex;
 static std::map<int, std::string> g_logoTileB64;  // col*16+row -> PNG base64 ("" = missing)
@@ -2611,21 +2682,71 @@ static bool IsLogoKey(const ButtonInfo& info)
            IsPlusXLDevice(info.device);
 }
 
-// Draws the logo piece (logo mode) or a blank key (tile outside logo mode).
+// Organ key with no installed organ behind it (spare slot of the generated profile or
+// organ uninstalled). While the organ list is unknown, keys that never had an organ
+// name stay blank and the others show OFFLINE. Caller holds g_buttonsMutex.
+static bool IsUnusedOrganSlot(const ButtonInfo& info)
+{
+    if (info.action != "com.ahlbornbridge.organ.load" || info.currentOrgan || info.organIndex <= 0)
+        return false;
+    if (g_organListReceived.load())
+        return IsRemovedOrganIndex(info.organIndex);
+    return info.organName.empty();
+}
+
+// Draws the logo piece (logo mode) or a blank key (tile or unused organ slot).
 // Returns true when the key was handled; false means normal organ rendering.
 // Caller holds g_buttonsMutex.
 static bool RenderLogoKey(const std::string& ctx, ButtonInfo& info, bool logoMode)
 {
     const bool isTile = (info.action == kTileAction);
+    const bool unusedSlot = !isTile && IsUnusedOrganSlot(info);
+    if (unusedSlot && !info.organName.empty())
+    {
+        // Organ removed from OrganDefinitions: drop the stale name saved in the key,
+        // so the key stays blank (not OFFLINE) while the bridge is disconnected.
+        info.organName.clear();
+        SdSetSettings(ctx, "{\"organIndex\":" + std::to_string(info.organIndex) + ",\"organName\":\"\"}");
+    }
     if (logoMode && IsLogoKey(info))
     {
         std::string tile = GetLogoTileB64(info.col, info.row);
         if (!tile.empty())
         {
+            std::string version;
+            if (info.col == kVersionKeyCol && info.row == kVersionKeyRow)
+            {
+                std::lock_guard<std::mutex> vl(g_logoVersionMutex);
+                version = g_logoVersion;
+            }
             std::string marker = "logo:" + std::to_string(info.col) + "," + std::to_string(info.row);
+            if (!version.empty())
+                marker += ":v" + version;
             if (info.lastSvg != marker)
             {
-                if (isTile)
+                if (!version.empty())
+                {
+                    std::string svg = "<svg width='144' height='144' xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'>";
+                    svg += "<image x='0' y='0' width='144' height='144' href='data:image/png;base64," + tile +
+                           "' xlink:href='data:image/png;base64," + tile + "'/>";
+                    svg += "<rect x='10' y='46' width='124' height='52' rx='10' fill='#000000' fill-opacity='0.45' stroke='#2799F0' stroke-opacity='0.55' stroke-width='1.5'/>";
+                    svg += "<text x='72' y='65' font-family='Arial' font-size='12' fill='#8A93A3' text-anchor='middle' font-weight='bold' letter-spacing='2'>VERSION</text>";
+                    svg += "<text x='72' y='89' font-family='Arial' font-size='21' fill='#E6EAF0' text-anchor='middle' font-weight='bold'>" + XmlEscape(version) + "</text>";
+                    svg += "</svg>";
+                    if (isTile)
+                    {
+                        SdSetImage(ctx, svg);
+                        SdSetTitle(ctx, "");
+                    }
+                    else
+                    {
+                        SdSetImage(ctx, svg, 0);
+                        SdSetImage(ctx, svg, 1);
+                        SdSetTitle(ctx, "", 0);
+                        SdSetTitle(ctx, "", 1);
+                    }
+                }
+                else if (isTile)
                 {
                     SdSetImagePng(ctx, tile);
                     SdSetTitle(ctx, "");
@@ -2647,16 +2768,31 @@ static bool RenderLogoKey(const std::string& ctx, ButtonInfo& info, bool logoMod
             return true;
         }
     }
-    if (isTile)
+    if (isTile || unusedSlot)
     {
         static const std::string kBlankSvg =
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"144\" height=\"144\" viewBox=\"0 0 144 144\">"
             "<rect width=\"144\" height=\"144\" fill=\"#000000\"/></svg>";
         if (info.lastSvg != kBlankSvg)
         {
-            SdSetImage(ctx, kBlankSvg);
-            SdSetTitle(ctx, "");
+            if (isTile)
+            {
+                SdSetImage(ctx, kBlankSvg);
+                SdSetTitle(ctx, "");
+            }
+            else
+            {
+                SdSetImage(ctx, kBlankSvg, 0);
+                SdSetImage(ctx, kBlankSvg, 1);
+                SdSetTitle(ctx, "", 0);
+                SdSetTitle(ctx, "", 1);
+            }
             info.lastSvg = kBlankSvg;
+        }
+        if (unusedSlot && info.lastState != 0)
+        {
+            SdSetState(ctx, 0);
+            info.lastState = 0;
         }
         return true;
     }
@@ -2674,6 +2810,8 @@ static bool IsLogoKeyPressBlocked(const std::string& ctx, const std::string& act
     {
         std::lock_guard<std::mutex> lk(g_buttonsMutex);
         auto it = g_visibleButtons.find(ctx);
+        if (it != g_visibleButtons.end() && IsUnusedOrganSlot(it->second))
+            return true;
         logoKey = it != g_visibleButtons.end() && IsLogoKey(it->second);
     }
     return logoKey && IsLogoModeActive();
@@ -3181,15 +3319,19 @@ static std::string BuildStatusPanelSvg(int segment)
             if (loadingPct < 0) loadingPct = 0;
             if (loadingPct > 100) loadingPct = 100;
             int barW = 1120 * loadingPct / 100;
+            const bool configReload = g_configPatchReloadActive.load();
             snprintf(buf, sizeof(buf),
-                "<text x='40' y='34' font-family='Arial' font-size='15' font-weight='bold' fill='#8a929c'>LOADING</text>"
+                "<text x='40' y='34' font-family='Arial' font-size='15' font-weight='bold' fill='#8a929c'>%s</text>"
                 "<text x='1160' y='34' font-family='Arial' font-size='22' font-weight='bold' fill='#f2c230' text-anchor='end'>%d %%</text>"
                 "<rect x='40' y='48' width='1120' height='28' rx='6' fill='#22272e'/>"
                 "<rect x='40' y='48' width='%d' height='28' rx='6' fill='#f2c230'/>",
-                loadingPct, barW);
+                configReload ? "SETUP" : "LOADING", loadingPct, barW);
             body += buf;
             body += "<text x='140' y='34' font-family='Arial' font-size='22' font-weight='bold' fill='#ffffff'>" + XmlEscape(name) + "</text>";
-            body += "<text x='600' y='95' font-family='Arial' font-size='15' font-weight='bold' fill='#ff9b1f' text-anchor='middle'>Hold the organ key to cancel loading</text>";
+            if (configReload)
+                body += "<text x='600' y='95' font-family='Arial' font-size='15' font-weight='bold' fill='#4fc3f7' text-anchor='middle'>New organ: one-time reload to apply the AhlbornBridge configuration</text>";
+            else
+                body += "<text x='600' y='95' font-family='Arial' font-size='15' font-weight='bold' fill='#ff9b1f' text-anchor='middle'>Hold the organ key to cancel loading</text>";
         }
     }
 
@@ -3441,6 +3583,13 @@ static void UpdateAllButtons()
                 ? ("{\"switchIndex\":" + std::to_string(info.switchIndex) + ",\"switchName\":\"" + EscapeJson(title) + "\"}")
                 : ("{\"organIndex\":" + std::to_string(info.organIndex) + ",\"organName\":\"" + EscapeJson(title) + "\"}");
             SdSetSettings(ctx, settingsJson);
+        }
+        else if (!isSwitchAction && !isActiveSensingAction && !info.currentOrgan && !info.organName.empty()
+                 && IsRemovedOrganIndex(info.organIndex))
+        {
+            // Organ removed from OrganDefinitions: drop the stale name saved in the key.
+            info.organName.clear();
+            SdSetSettings(ctx, "{\"organIndex\":" + std::to_string(info.organIndex) + ",\"organName\":\"\"}");
         }
 
         int st = isActiveSensingAction
@@ -3805,13 +3954,78 @@ static void ParseOrganList(const std::string& json)
     }
 
     int count = (int)organs.size();
+    std::vector<OrganEntry> oldOrgans;
     {
         std::lock_guard<std::mutex> lk(g_organsMutex);
-        g_organs = std::move(organs);
+        oldOrgans = std::move(g_organs);
+        g_organs = organs;
+    }
+    g_organListReceived = true;
+
+    // Installed indexes follow the alphabetical order of the organ definitions, so
+    // installing/removing an organ can shift them: the preset panel (organ pick,
+    // last organ, preset cache) is keyed by index and must follow the organ names.
+    auto nameAt = [](const std::vector<OrganEntry>& list, int index) -> const std::string* {
+        for (const auto& e : list)
+            if (e.index == index)
+                return &e.name;
+        return nullptr;
+    };
+    auto indexOf = [](const std::vector<OrganEntry>& list, const std::string& name) {
+        for (const auto& e : list)
+            if (e.name == name)
+                return e.index;
+        return 0;
+    };
+    bool listChanged = oldOrgans.size() != organs.size();
+    for (size_t i = 0; !listChanged && i < organs.size(); ++i)
+    {
+        const std::string* oldName = nameAt(oldOrgans, organs[i].index);
+        listChanged = !oldName || *oldName != organs[i].name;
+    }
+    if (listChanged && !oldOrgans.empty())
+    {
+        // A newly installed organ becomes the panel organ (ready to be loaded).
+        int addedIndex = 0;
+        for (const auto& e : organs)
+            if (indexOf(oldOrgans, e.name) == 0)
+            {
+                addedIndex = e.index;
+                break;
+            }
+        auto remap = [&](int oldIndex) {
+            const std::string* name = oldIndex > 0 ? nameAt(oldOrgans, oldIndex) : nullptr;
+            return name ? indexOf(organs, *name) : 0;
+        };
+        int panel = 0, last = 0;
+        {
+            std::lock_guard<std::mutex> pl(g_presetPanelMutex);
+            g_panelOrganIndex = addedIndex > 0 ? addedIndex : remap(g_panelOrganIndex);
+            g_lastOrganIndex = remap(g_lastOrganIndex);
+            g_presetsOrganIndex = 0;
+            g_presetsCurrent = 0;
+            g_presets.clear();
+            g_presetsRequestedFor = 0;
+            g_presetSelPos = -1;
+            g_presetAnimFrom = -1.0;
+            g_presetPanelNote.clear();
+            g_presetPanelNoteError = false;
+            panel = g_panelOrganIndex;
+            last = g_lastOrganIndex;
+        }
+        ++g_presetSelGen;
+        Log("[Pipe] ParseOrganList: organ list changed -> preset panel organ=%d (added=%d) last=%d, presets reloaded",
+            panel, addedIndex, last);
     }
 
     Log("[Pipe] ParseOrganList: received %d organs", count);
     UpdateAllButtons();
+    if (listChanged && !oldOrgans.empty())
+    {
+        if (g_pipeConnected)
+            EnsurePanelPresets(true);
+        UpdateAllHwDisplays();
+    }
 }
 
 static void ParseSwitchList(const std::string& json)
@@ -4291,6 +4505,10 @@ static void HandlePipeMessage(const std::string& msg)
         bool consoleConnected = (msg.find("\"consoleConnected\":true") != std::string::npos);
         bool hauptwerkRunning = (msg.find("\"hauptwerkRunning\":true") != std::string::npos);
         bool biduleSplashActive = (msg.find("\"biduleSplashActive\":true") != std::string::npos);
+        const bool configPatchReload = (msg.find("\"configPatchReload\":true") != std::string::npos);
+        const bool configPatchReloadChanged = (g_configPatchReloadActive.exchange(configPatchReload) != configPatchReload);
+        if (configPatchReloadChanged)
+            Log("[Pipe] Config patch reload %s", configPatchReload ? "started" : "ended");
         int audioClipping = JsonExtractInt(msg, "audioClipping");
         if (audioClipping < 0) audioClipping = 0;
         if (audioClipping > 2) audioClipping = 2;
@@ -4346,7 +4564,12 @@ static void HandlePipeMessage(const std::string& msg)
             g_hauptwerkRunning = hauptwerkRunning;
             g_biduleSplashActive = biduleSplashActive;
             std::string bv = JsonExtractString(msg, "appVersion");
-            if (!bv.empty()) g_bridgeVersion = bv;
+            if (!bv.empty())
+            {
+                g_bridgeVersion = bv;
+                std::lock_guard<std::mutex> vl(g_logoVersionMutex);
+                g_logoVersion = bv;
+            }
             g_midiConsoleIn = msg.find("\"midiConsoleIn\":true") != std::string::npos;
             g_midiVirtualB = msg.find("\"midiVirtualB\":true") != std::string::npos;
             g_biduleRunning = msg.find("\"biduleRunning\":true") != std::string::npos;
@@ -4488,6 +4711,8 @@ static void HandlePipeMessage(const std::string& msg)
             s_lastStateLog = stateBuf;
             Log("[Pipe] State update: %s", stateBuf);
         }
+        if (configPatchReloadChanged)
+            UpdateAllHwDisplays();
         UpdateAllButtons();
     }
 }
@@ -4578,6 +4803,7 @@ static void PipeReaderThread()
                 }
             }
             g_pipeConnected = false;
+            g_organListReceived = false;
             {
                 std::lock_guard<std::mutex> ol(g_organsMutex);
                 g_organs.clear();
@@ -6019,6 +6245,10 @@ static void HandleSdEvent(const std::string& json)
                 }).detach();
             }
         }
+        else if (organIndex > 0 && IsRemovedOrganIndex(organIndex))
+        {
+            Log("[SD] keyDown: organ %d is no longer installed -> ignored", organIndex);
+        }
         else if (organIndex > 0)
         {
             // If a latched red clip marker is present, the first press only
@@ -6490,7 +6720,9 @@ static void HandleSdEvent(const std::string& json)
             context.c_str(), organIndex, switchIndex, organName.c_str(), switchName.c_str());
 
         std::string actionName;
+        bool logoHandled = false;
         {
+            const bool logoMode = IsLogoModeActive();
             std::lock_guard<std::mutex> lk(g_buttonsMutex);
             auto it = g_visibleButtons.find(context);
             if (it != g_visibleButtons.end())
@@ -6504,8 +6736,11 @@ static void HandleSdEvent(const std::string& json)
                     it->second.organName = organName;
                 if (!switchName.empty())
                     it->second.organName = switchName;
+                logoHandled = RenderLogoKey(context, it->second, logoMode);
             }
         }
+        if (logoHandled)
+            return;
 
         std::string title = (actionName == "com.ahlbornbridge.activesensing") ? ResolveActiveSensingTitle()
                            : ((actionName == "com.ahlbornbridge.switch") ? ResolveSwitchTitle(switchIndex, switchName)

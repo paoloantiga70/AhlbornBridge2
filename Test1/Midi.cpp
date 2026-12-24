@@ -7,10 +7,12 @@
 #include "Midi2Endpoint.h"
 #include "PresetOverlay.h"
 #include <cwchar>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <memory>
 #include <thread>
+#include <mutex>
 #include <shlobj.h>
 #include <knownfolders.h>
 
@@ -133,6 +135,7 @@ std::atomic<bool> g_biduleEmptyLoaded{ false };
 std::atomic<int> g_streamDeckLoadingInstalledOrganIndex{ 0 };
 std::atomic<int> g_streamDeckLoadingProgress{ 0 };
 std::atomic<bool> g_streamDeckBiduleSplashActive{ false };
+std::atomic<unsigned long long> g_configPatchReloadSince{ 0 };
 std::atomic<TrayIconImageStatus> g_trayIconImageStatus{ TrayIconImageStatus::Disabled };
 std::wstring g_hauptwerkOrganTitle;
 std::atomic<bool> g_autoDetectMidiSettingsActive{ false };
@@ -658,6 +661,32 @@ namespace
     // Set with g_pendingInstalledOrganIndex: load via the "Load organ, adjusting
     // rank audio/memory options/routing ..." menu item (rank options dialog shown).
     std::atomic<bool> g_pendingInstalledOrganAdjusting{ false };
+    // Set when the organ just loaded is reloaded once to apply the Config_patch
+    // (its settings file did not exist before the load, or it was loaded from
+    // Hauptwerk directly). The reload skips the Bidule profile save.
+    std::atomic<bool> g_configPatchReload{ false };
+    // Organs with a Config_patch reload in progress, or whose reload did not manage to
+    // patch the settings file: no further automatic reload for them (no reload loop).
+    // Released once the patch is applied, so a reinstalled organ is handled again.
+    std::mutex g_configPatchReloadLock;
+    std::vector<std::wstring> g_configPatchReloadBlocked;
+
+    bool TryBlockConfigPatchReload(const std::wstring& uid)
+    {
+        std::lock_guard<std::mutex> lock(g_configPatchReloadLock);
+        if (std::find(g_configPatchReloadBlocked.begin(), g_configPatchReloadBlocked.end(), uid) != g_configPatchReloadBlocked.end())
+            return false;
+        g_configPatchReloadBlocked.push_back(uid);
+        return true;
+    }
+
+    void ReleaseConfigPatchReload(const std::wstring& uid)
+    {
+        std::lock_guard<std::mutex> lock(g_configPatchReloadLock);
+        g_configPatchReloadBlocked.erase(
+            std::remove(g_configPatchReloadBlocked.begin(), g_configPatchReloadBlocked.end(), uid),
+            g_configPatchReloadBlocked.end());
+    }
     // Tick of the last time the Organ menu closed with the adjusting item
     // highlighted (user pick, or dismissal: confirmed only if a "Load organ"
     // dialog follows). Set by HauptwerkMenuWinEventProc, consumed by
@@ -734,8 +763,10 @@ namespace
 					{
 						int idx = g_pendingInstalledOrganIndex.load();
 						bool adjusting = g_pendingInstalledOrganAdjusting.exchange(false);
-						printf("[Deferred] LoadInstalledOrgan %d%s — loading via GUI automation\n", idx,
-							adjusting ? " (adjusting rank options)" : "");
+						bool patchReload = g_configPatchReload.exchange(false);
+						printf("[Deferred] LoadInstalledOrgan %d%s%s — loading via GUI automation\n", idx,
+							adjusting ? " (adjusting rank options)" : "",
+							patchReload ? " (reload to apply Config_patch)" : "");
 							g_streamDeckLoadingInstalledOrganIndex.store(idx);
 							g_streamDeckLoadingProgress.store(0);
 							NotifyStreamDeckOrganState(g_currentLoadedInstalledOrganIndex.load());
@@ -745,7 +776,9 @@ namespace
 						if (g_currentLoadedInstalledOrganIndex.load() > 0)
 						{
 							printf("[Deferred] Organ already loaded — muting Bidule and unloading before loading new organ.\n");
-							if (IsProcessRunningByName(L"bidule.exe") || IsProcessRunningByName(L"Bidule.exe"))
+							// On a Config_patch reload the Bidule profile of this organ was never
+							// opened, so Bidule must not be saved into it.
+							if (!patchReload && (IsProcessRunningByName(L"bidule.exe") || IsProcessRunningByName(L"Bidule.exe")))
 							{
 								int prevIdx = g_currentLoadedInstalledOrganIndex.load();
 								std::wstring savePath = BuildBiduleProfilePathForOrgan(prevIdx);
@@ -798,6 +831,10 @@ namespace
 								printf("[Deferred] Warning: organ still loaded after unload wait, proceeding anyway.\n");
 							else
 								printf("[Deferred] Organ unloaded successfully, proceeding with load.\n");
+							// Hauptwerk writes the organ settings file on unload: let it finish
+							// before the patch below reads it.
+							if (patchReload)
+								Sleep(1000);
 						}
 
                         if (!IsProcessRunningByName(L"Hauptwerk.exe") || g_hauptwerkMainWindow.load() == nullptr)
@@ -903,6 +940,19 @@ namespace
 
 							// Apply the Config_patch SysFunction MIDI blocks (or the built-in combination nodes)
 							EnsureOrganSysFunctionSwitchInputs(organInfo.uniqueOrganId);
+							if (patchReload)
+							{
+								if (!IsOrganSysFunctionPatchPending(organInfo.uniqueOrganId))
+								{
+									ReleaseConfigPatchReload(organInfo.uniqueOrganId);
+									printf("[ConfigPatch] Organ %S patched: loading it again.\n", organInfo.uniqueOrganId.c_str());
+								}
+								else
+								{
+									printf("[ConfigPatch] Organ %S still not patched after the reload: no further automatic reload this session.\n",
+										organInfo.uniqueOrganId.c_str());
+								}
+							}
 						}
 						else
 						{
@@ -915,12 +965,16 @@ namespace
 							if (!LoadOrganByName(g_hauptwerkMainWindow, name, adjusting))
 							{
 								printf("Bridge is unchecked!!..\n");
+								if (patchReload)
+									g_configPatchReloadSince.store(0);
 							}
 						}
 						else
 						{
 							printf("[Deferred] Installed organ index %d not found (list size=%zu).\n",
 								idx, names.size());
+							if (patchReload)
+								g_configPatchReloadSince.store(0);
 							}
 							break;
 						}
@@ -1595,6 +1649,28 @@ namespace
         return ok;
     }
 
+    // After a load Hauptwerk may still show dialogs the user must confirm (the organ
+    // configuration wizard, INF:2336, on an organ's first load); it starts audio and
+    // MIDI (INF:2505) only once they are closed. 1 = audio started after the last
+    // completed load (INF:2157 / INF:2159), 0 = not yet, -1 = log not readable.
+    int HauptwerkAudioStartedAfterLastLoad()
+    {
+        std::wstring text;
+        if (!ReadHauptwerkLogText(0, 256 * 1024, text))
+            return -1;
+        const size_t npos = std::wstring::npos;
+        size_t pStart = text.rfind(L"INF:2106 ");
+        size_t pLoaded = text.rfind(L"INF:2157 ");
+        size_t p2159 = text.rfind(L"INF:2159 ");
+        if (p2159 != npos && (pLoaded == npos || p2159 > pLoaded))
+            pLoaded = p2159;
+        if (pLoaded == npos)
+            return (pStart == npos) ? -1 : 0;
+        if (pStart != npos && pStart > pLoaded)
+            return 0;
+        return (text.find(L"INF:2505 ", pLoaded) != npos) ? 1 : 0;
+    }
+
     unsigned long long GetHauptwerkLogSize()
     {
         WIN32_FILE_ATTRIBUTE_DATA fad{};
@@ -2238,6 +2314,8 @@ namespace
 
 				if (enteringOnlineState)
 				{
+					if (g_configPatchReloadSince.exchange(0) != 0)
+						printf("[ConfigPatch] Reload complete.\n");
 					int loadedInstalledOrganIndex = g_currentLoadedInstalledOrganIndex.load();
 					if (loadedInstalledOrganIndex <= 0 && enteringFromStandby)
 					{
@@ -2251,6 +2329,22 @@ namespace
 						{
 							resolved = FindInstalledOrganIndexByOrganFileName(logLoadedOrganFile);
 							source = "Hauptwerk log";
+						}
+						if (resolved <= 0)
+						{
+							// Hauptwerk loads a new organ right after installing it, and the
+							// OrganDefinitions watcher defers the list refresh while an organ is
+							// loading: refresh the installed organ list now and retry.
+							printf("[TitleMonitor] Loaded organ not in the installed list: refreshing it.\n");
+							ReloadInstalledOrgans();
+							iidx = FindOrganNameIndex(LoadInstalledOrganNames(), ExtractOrganTitle(title));
+							resolved = (iidx >= 0) ? iidx + 1 : 0;
+							source = "window title (refreshed list)";
+							if (resolved <= 0 && !logLoadedOrganFile.empty())
+							{
+								resolved = FindInstalledOrganIndexByOrganFileName(logLoadedOrganFile);
+								source = "Hauptwerk log (refreshed list)";
+							}
 						}
 						if (resolved > 0)
 						{
@@ -2272,7 +2366,92 @@ namespace
 					if (loadedInstalledOrganIndex > 0)
 						SaveLastLoadedOrgan(GetInstalledOrganUniqueId(loadedInstalledOrganIndex));
 					NotifyStreamDeckOrganState(loadedInstalledOrganIndex);
-					if (loadedInstalledOrganIndex > 0 && ShouldUseBiduleForInstalledOrgan(loadedInstalledOrganIndex))
+
+					// The Config_patch is written before the load, so it misses an organ whose
+					// settings file Hauptwerk creates only on its first load (or one loaded
+					// from Hauptwerk directly). Reload it once: the deferred load unloads it,
+					// patches the file and loads it again. Once per organ per session.
+					bool patchReloadScheduled = false;
+					if (loadedInstalledOrganIndex > 0 && !g_rankOptionsDialogActive.load() && !g_rankPresetSessionRunning.load())
+					{
+						std::wstring uidNow = GetInstalledOrganUniqueId(loadedInstalledOrganIndex);
+						if (!uidNow.empty()
+							&& IsOrganSysFunctionPatchPending(uidNow)
+							&& TryBlockConfigPatchReload(uidNow))
+						{
+							patchReloadScheduled = true;
+							printf("[ConfigPatch] Organ %S loaded without the Config_patch: reloading it once to apply it.\n", uidNow.c_str());
+							std::thread([reloadIdx = loadedInstalledOrganIndex, uid = uidNow]()
+							{
+								auto organChanged = [reloadIdx]()
+								{
+									return !running || g_currentLoadedInstalledOrganIndex.load() != reloadIdx || g_pendingOrganLoad.load();
+								};
+
+								// The first load of an organ ends with the organ configuration wizard:
+								// unloading while its dialogs are open fails, so wait until the user
+								// has confirmed them (Hauptwerk then starts audio and MIDI).
+								const ULONGLONG waitStart = GetTickCount64();
+								bool waitLogged = false;
+								for (;;)
+								{
+									if (organChanged())
+									{
+										printf("[ConfigPatch] Organ changed meanwhile: reload cancelled.\n");
+										ReleaseConfigPatchReload(uid);
+										return;
+									}
+									int audioStarted = HauptwerkAudioStartedAfterLastLoad();
+									if (audioStarted != 0)
+									{
+										if (audioStarted < 0)
+											printf("[ConfigPatch] Hauptwerk log not readable: reloading without waiting for its dialogs.\n");
+										else if (waitLogged)
+											printf("[ConfigPatch] Hauptwerk dialogs confirmed (audio and MIDI started).\n");
+										break;
+									}
+									if (!waitLogged)
+									{
+										printf("[ConfigPatch] Waiting for the Hauptwerk dialogs (organ configuration wizard) to be confirmed before reloading.\n");
+										waitLogged = true;
+									}
+									if (GetTickCount64() - waitStart > 10ULL * 60 * 1000)
+									{
+										printf("[ConfigPatch] Hauptwerk dialogs still open after 10 minutes: reload cancelled (the patch is applied at the next load).\n");
+										ReleaseConfigPatchReload(uid);
+										return;
+									}
+									Sleep(250);
+								}
+
+								Sleep(1500);
+								for (int w = 0; w < 100 && g_isLoadingOrgan.load(); ++w)
+									Sleep(100);
+								if (organChanged())
+								{
+									printf("[ConfigPatch] Organ changed meanwhile: reload cancelled.\n");
+									ReleaseConfigPatchReload(uid);
+									return;
+								}
+								g_configPatchReloadSince.store(GetTickCount64());
+								{
+									std::vector<std::wstring> names = LoadInstalledOrganNames();
+									std::wstring organName = (reloadIdx <= static_cast<int>(names.size())) ? names[reloadIdx - 1] : std::wstring();
+									std::wstring msg = (organName.empty() ? std::wstring(L"The organ") : organName) +
+										L" is reloaded once to apply the AhlbornBridge configuration.";
+									ShowTrayBalloon(L"New organ: one-time reload", msg.c_str(), 1 /* NIIF_INFO */);
+								}
+								g_configPatchReload.store(true);
+								EnqueueLoadInstalledOrgan(reloadIdx, false);
+							}).detach();
+						}
+					}
+
+					if (patchReloadScheduled)
+					{
+						printf("[Bidule] Profile not opened: the organ is about to be reloaded.\n");
+					}
+					else if (loadedInstalledOrganIndex > 0 && ShouldUseBiduleForInstalledOrgan(loadedInstalledOrganIndex))
 					{
 						// Profiles deleted by hand: fall back to the Default template.
 						ReconcileOrganBiduleProfiles(GetInstalledOrganUniqueId(loadedInstalledOrganIndex));

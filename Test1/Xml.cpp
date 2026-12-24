@@ -11,6 +11,8 @@
 #include <vector>
 #include <algorithm>
 #include <mutex>
+#include <atomic>
+#include <thread>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <shellapi.h>
@@ -90,6 +92,8 @@ namespace
     std::wstring ReadHauptwerkStandbyOrgans();
     std::wstring ReadHauptwerkInstalledOrgans();
     void SetCurrentPresetBiduleAttr(std::wstring& organContent, const std::wstring& profile);
+    void CheckRemovedOrganBiduleProfiles(const std::wstring& previousFragment, const std::wstring& currentFragment);
+    std::wstring FindReusableBiduleProfile(const std::wstring& organName);
     void EnsureAudioSettingsLoaded();
     std::wstring NormalizeAhlbornSwitchesSection(const std::wstring& section);
     std::wstring NormalizeOrganStopMappingsSection(const std::wstring& section);
@@ -250,12 +254,66 @@ namespace
         }
     }
 
+    // The "<Organ id=.. displayName=..>name" header lines: what the Stream Deck organ keys show.
+    std::wstring InstalledOrganListSignature(const std::wstring& fragment)
+    {
+        std::wstring sig;
+        size_t pos = 0;
+        while ((pos = fragment.find(L"<Organ id=\"", pos)) != std::wstring::npos)
+        {
+            size_t end = fragment.find_first_of(L"\r\n", pos);
+            if (end == std::wstring::npos) end = fragment.size();
+            sig.append(fragment, pos, end - pos);
+            sig += L'\n';
+            pos = end;
+        }
+        return sig;
+    }
+
+    std::wstring s_installedOrgansSignature;
+    bool s_installedOrgansSignatureValid = false;
+    std::atomic<bool> s_organListNotifyPending{ false };
+
+    // Persists the organ list and notifies Stream Deck (organ list + profile sync).
+    // Coalesced, and held while an organ is loading: the profile sync may restart Stream Deck.
+    void ScheduleOrganListNotify()
+    {
+        if (s_organListNotifyPending.exchange(true))
+            return;
+        std::thread([]() {
+            Sleep(1000);
+            while (g_isLoadingOrgan.load())
+                Sleep(500);
+            s_organListNotifyPending = false;
+            RefreshSettingsFile();
+            NotifyStreamDeckOrganList();
+        }).detach();
+    }
+
     void EnsureInstalledOrgansLoaded()
     {
         if (!s_installedOrgansLoaded)
         {
             s_installedOrgansLoaded = true;
+            const bool firstLoad = !s_installedOrgansSignatureValid;
+            std::wstring previousFragment = firstLoad ? std::wstring() : s_cachedInstalledOrgans;
             s_cachedInstalledOrgans = ReadHauptwerkInstalledOrgans();
+
+            // The cache is rebuilt from many paths; any of them may be the first
+            // to see an organ installed or removed.
+            std::wstring sig = InstalledOrganListSignature(s_cachedInstalledOrgans);
+            const bool changed = !firstLoad && sig != s_installedOrgansSignature;
+            if (changed)
+            {
+                printf("[OrganWatcher] Installed organ list changed, notifying Stream Deck.\n");
+                ScheduleOrganListNotify();
+            }
+            s_installedOrgansSignature = sig;
+            s_installedOrgansSignatureValid = true;
+
+            // At first load Settings.xml still lists organs removed while the app was closed.
+            if (firstLoad || changed)
+                CheckRemovedOrganBiduleProfiles(previousFragment, s_cachedInstalledOrgans);
         }
     }
 
@@ -922,11 +980,13 @@ namespace
         std::map<std::wstring, std::wstring> existingOutputDeviceByUniqueId;
         std::map<std::wstring, std::wstring> existingBiduleProfileByUniqueId;
         std::map<std::wstring, std::wstring> existingPresetsByUniqueId;
+        bool existingOrgansKnown = false;
         {
             std::wstring existingSettingsXml;
             std::wstring installedOrgansSection;
             if (TryReadSettingsXml(existingSettingsXml) && TryGetSection(existingSettingsXml, L"InstalledOrgans", installedOrgansSection))
             {
+                existingOrgansKnown = true;
                 size_t pos = 0;
                 while (true)
                 {
@@ -1150,7 +1210,17 @@ namespace
 				std::wstring biduleProfile;
 				auto biduleIt = existingBiduleProfileByUniqueId.find(uniqueOrganID);
 				if (biduleIt != existingBiduleProfileByUniqueId.end())
+				{
 					biduleProfile = biduleIt->second;
+				}
+				else if (existingOrgansKnown)
+				{
+					// Organ (re)installed: profiles kept from a previous install are linked back.
+					biduleProfile = FindReusableBiduleProfile(name);
+					if (!biduleProfile.empty())
+						printf("ReadHauptwerkInstalledOrgans: %S re-linked to kept Bidule profile '%S'\n",
+							name.c_str(), biduleProfile.c_str());
+				}
 				result += L"    <Organ id=\"" + idStr + L"\"" + displayAttr + L">" + name + L"\r\n";
 				result += L"       <o><Identification_UniqueOrganID>" + uniqueOrganID + L"</Identification_UniqueOrganID></o>\r\n";
 				result += L"       <o><Number_Channels>" + (numberChannels > 0 ? std::to_wstring(numberChannels) : L"") + L"</Number_Channels></o>\r\n";
@@ -4448,6 +4518,10 @@ void ReloadStandbyOrgans()
 
 void ReloadInstalledOrgans()
 {
+    // Called by the OrganDefinitions watcher and by the title monitor (organ just
+    // installed and loaded): one reload at a time.
+    static std::mutex s_reloadMutex;
+    std::lock_guard<std::mutex> reloadLock(s_reloadMutex);
     s_installedOrgansLoaded = false;
     EnsureInstalledOrgansLoaded();
 
@@ -4482,7 +4556,7 @@ void ReloadInstalledOrgans()
     WriteSettingsXml(inputName, input2Name, outputName, output2Name, routerEnabled, closeSettingsOnDisconnect, showDebugConsole, checkForUpdateOnStart, devEnabled);
 
     // Notify the Stream Deck plugin that the organ list has changed
-    NotifyStreamDeckOrganList();
+    ScheduleOrganListNotify();
 }
 
 // ---------------------------------------------------------------
@@ -4492,6 +4566,30 @@ namespace
 {
     HANDLE g_organWatcherThread = nullptr;
     HANDLE g_organWatcherStopEvent = nullptr;
+
+    // True while another process holds an organ definition open for writing.
+    bool IsAnyOrganDefinitionBeingWritten(const std::wstring& organDir)
+    {
+        bool busy = false;
+        WIN32_FIND_DATAW fd;
+        HANDLE hFind = FindFirstFileW((organDir + L"\\*.Organ_Hauptwerk_xml").c_str(), &fd);
+        if (hFind == INVALID_HANDLE_VALUE)
+            return false;
+        do
+        {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            HANDLE h = CreateFileW((organDir + L"\\" + fd.cFileName).c_str(), GENERIC_READ, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+            {
+                if (GetLastError() == ERROR_SHARING_VIOLATION) { busy = true; break; }
+                continue;
+            }
+            CloseHandle(h);
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+        return busy;
+    }
 
     DWORD WINAPI OrganFolderWatcherThread(LPVOID)
     {
@@ -4541,16 +4639,38 @@ namespace
 
             if (result == WAIT_OBJECT_0 + 1)
             {
-                // Wait for file operations to settle before rescanning.
-                Sleep(1500);
+                // Wait until the folder is quiet and no definition is still being
+                // written: installing an organ copies a large file for many seconds.
+                bool stop = false;
+                for (int i = 0; i < 150; ++i)
+                {
+                    HANDLE hMore = FindFirstChangeNotificationW(organDir.c_str(), FALSE, kFilter);
+                    if (hMore == INVALID_HANDLE_VALUE)
+                    {
+                        Sleep(2000);
+                        break;
+                    }
+                    HANDLE moreHandles[2] = { g_organWatcherStopEvent, hMore };
+                    DWORD r = WaitForMultipleObjects(2, moreHandles, FALSE, 2000);
+                    FindCloseChangeNotification(hMore);
+                    if (r == WAIT_OBJECT_0) { stop = true; break; }
+                    if (r == WAIT_TIMEOUT && !IsAnyOrganDefinitionBeingWritten(organDir))
+                        break;
+                }
+                if (stop)
+                    break;
 
-                // Don't reload while an organ is being loaded — Hauptwerk
-                // may touch files in OrganDefinitions during loading, which
-                // would trigger UpdateStreamDeckProfileTitles and kill SD.
+                // Hauptwerk may touch OrganDefinitions while loading an organ: reload
+                // once loading is over (the change may be a real install).
                 if (g_isLoadingOrgan.load())
                 {
-                    printf("[OrganWatcher] Change detected but organ is loading, skipping reload.\n");
-                    continue;
+                    printf("[OrganWatcher] Change detected while an organ is loading, reload deferred.\n");
+                    while (g_isLoadingOrgan.load())
+                    {
+                        if (WaitForSingleObject(g_organWatcherStopEvent, 500) == WAIT_OBJECT_0) { stop = true; break; }
+                    }
+                    if (stop)
+                        break;
                 }
 
                 printf("[OrganWatcher] Change detected in OrganDefinitions, reloading...\n");
@@ -7116,15 +7236,13 @@ namespace
         return _wcsicmp(a.c_str(), b.c_str()) == 0;
     }
 
-    // "<organ name> (PresetNN).bidule" files of the organ in the profiles folder.
-    std::vector<std::wstring> FindPresetBiduleProfiles(const std::wstring& uniqueOrganId)
+    // "<stem> (PresetNN).bidule" files in the profiles folder.
+    std::vector<std::wstring> FindPresetBiduleProfilesByStem(const std::wstring& stem)
     {
         std::vector<std::wstring> out;
-        const std::wstring sample = BuildPresetBiduleFileName(uniqueOrganId, 1);
-        const std::wstring sampleSuffix = L" (Preset01).bidule";
-        if (sample.size() <= sampleSuffix.size())
+        if (stem.empty())
             return out;
-        const std::wstring prefix = sample.substr(0, sample.size() - sampleSuffix.size()) + L" (Preset";
+        const std::wstring prefix = stem + L" (Preset";
         const std::wstring suffix = L").bidule";
         const std::wstring dir = GetBiduleProfilesDirPath();
 
@@ -7148,6 +7266,16 @@ namespace
         } while (FindNextFileW(h, &fd));
         FindClose(h);
         return out;
+    }
+
+    // "<organ name> (PresetNN).bidule" files of the organ in the profiles folder.
+    std::vector<std::wstring> FindPresetBiduleProfiles(const std::wstring& uniqueOrganId)
+    {
+        const std::wstring sample = BuildPresetBiduleFileName(uniqueOrganId, 1);
+        const std::wstring sampleSuffix = L" (Preset01).bidule";
+        if (sample.size() <= sampleSuffix.size())
+            return {};
+        return FindPresetBiduleProfilesByStem(sample.substr(0, sample.size() - sampleSuffix.size()));
     }
 }
 
@@ -7229,6 +7357,838 @@ int ClearOrganBiduleProfiles(const std::wstring& uniqueOrganId, bool deleteFiles
     SerializeAndPersistPresetMeta(ParseAllPresetMeta());
     printf("[Bidule] Organ %S: Bidule profiles cleared (%d file(s) deleted).\n", uniqueOrganId.c_str(), deleted);
     return deleted;
+}
+
+// ----- Bidule profiles of uninstalled organs -----
+namespace
+{
+    struct OrganBiduleEntry
+    {
+        std::wstring key;
+        std::wstring name;
+        std::wstring displayName;
+        std::wstring uniqueOrganId;
+        std::wstring biduleProfile;
+        std::vector<std::wstring> presetProfiles;
+    };
+
+    // <Organ> entries of an InstalledOrgans fragment (cache or Settings.xml).
+    std::vector<OrganBiduleEntry> ParseOrganBiduleEntries(const std::wstring& xml)
+    {
+        std::vector<OrganBiduleEntry> out;
+        size_t pos = 0;
+        while (true)
+        {
+            size_t organStart = xml.find(L"<Organ id=\"", pos);
+            if (organStart == std::wstring::npos)
+                break;
+            size_t openEnd = xml.find(L'>', organStart);
+            size_t closeStart = (openEnd == std::wstring::npos) ? std::wstring::npos : xml.find(L"</Organ>", openEnd);
+            if (closeStart == std::wstring::npos)
+                break;
+
+            std::wstring openTag = xml.substr(organStart, openEnd - organStart + 1);
+            std::wstring content = xml.substr(openEnd + 1, closeStart - openEnd - 1);
+            OrganBiduleEntry e;
+
+            size_t dp = openTag.find(L"displayName=\"");
+            if (dp != std::wstring::npos)
+            {
+                dp += 13;
+                size_t de = openTag.find(L'"', dp);
+                if (de != std::wstring::npos)
+                    e.displayName = openTag.substr(dp, de - dp);
+            }
+
+            size_t firstChild = content.find(L'<');
+            std::wstring nameBlock = content.substr(0, firstChild == std::wstring::npos ? content.size() : firstChild);
+            size_t nf = nameBlock.find_first_not_of(L" \t\r\n");
+            size_t nl = nameBlock.find_last_not_of(L" \t\r\n");
+            if (nf != std::wstring::npos)
+                e.name = nameBlock.substr(nf, nl - nf + 1);
+
+            TryGetTagStringValue(content, L"<Identification_UniqueOrganID>", L"</Identification_UniqueOrganID>", e.uniqueOrganId);
+            TryGetTagStringValue(content, L"<BiduleProfile>", L"</BiduleProfile>", e.biduleProfile);
+
+            size_t ps = content.find(L"<Presets");
+            size_t pe = (ps == std::wstring::npos) ? std::wstring::npos : content.find(L"</Presets>", ps);
+            if (pe != std::wstring::npos)
+            {
+                const std::wstring presets = content.substr(ps, pe - ps);
+                const std::wstring attr = L" bidule=\"";
+                size_t ap = 0;
+                while ((ap = presets.find(attr, ap)) != std::wstring::npos)
+                {
+                    ap += attr.size();
+                    size_t ae = presets.find(L'"', ap);
+                    if (ae == std::wstring::npos)
+                        break;
+                    std::wstring value = CachePresetXmlUnescapeAttr(presets.substr(ap, ae - ap));
+                    if (!value.empty())
+                        e.presetProfiles.push_back(value);
+                    ap = ae + 1;
+                }
+            }
+
+            e.key = e.uniqueOrganId.empty() ? e.name : NormalizeOrganKey(e.uniqueOrganId);
+            if (!e.name.empty())
+                out.push_back(e);
+            pos = closeStart + 8;
+        }
+        return out;
+    }
+
+    std::wstring OrganDefinitionsDirPath()
+    {
+        std::wstring root = s_rootHauptwerkSampleSets;
+        if (root.empty())
+        {
+            std::wstring xml, opts;
+            if (TryReadSettingsXml(xml) && TryGetSection(xml, L"Options", opts))
+                TryGetTagStringValue(opts, L"<RootFolder_HauptwerkSampleSetsAndComponents>",
+                                     L"</RootFolder_HauptwerkSampleSetsAndComponents>", root);
+        }
+        while (!root.empty() && (root.back() == L'\\' || root.back() == L'/'))
+            root.pop_back();
+        return root.empty() ? std::wstring() : root + L"\\OrganDefinitions";
+    }
+
+    // True only when the definitions folder is reachable and the organ file is gone,
+    // so an unreachable drive is never mistaken for an uninstall.
+    bool IsOrganDefinitionRemoved(const std::wstring& organName)
+    {
+        std::wstring dir = OrganDefinitionsDirPath();
+        if (dir.empty() || organName.empty())
+            return false;
+        DWORD attrs = GetFileAttributesW(dir.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY))
+            return false;
+        std::wstring file = dir + L"\\" + organName + L".Organ_Hauptwerk_xml";
+        if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return false;
+        DWORD err = GetLastError();
+        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+    }
+
+    std::wstring BiduleProfileInProfilesDir(const std::wstring& profile)
+    {
+        std::wstring name = FileNameOfPath(profile);
+        return name.empty() ? std::wstring() : GetBiduleProfilesDirPath() + L"\\" + name;
+    }
+
+    // Profile files left by a removed organ; templates and profiles referenced by an
+    // installed organ are never included.
+    std::vector<std::wstring> CollectRemovedOrganBiduleFiles(const OrganBiduleEntry& organ,
+                                                             const std::vector<OrganBiduleEntry>& installed)
+    {
+        std::vector<std::wstring> files;
+        auto usedByInstalled = [&](const std::wstring& fileName) {
+            for (const auto& c : installed)
+            {
+                if (_wcsicmp(FileNameOfPath(c.biduleProfile).c_str(), fileName.c_str()) == 0)
+                    return true;
+                for (const auto& p : c.presetProfiles)
+                    if (_wcsicmp(FileNameOfPath(p).c_str(), fileName.c_str()) == 0)
+                        return true;
+            }
+            return false;
+        };
+        auto add = [&](const std::wstring& path) {
+            if (path.empty() || IsDefaultBiduleProfilePath(path) || !CachePresetFileExists(path))
+                return;
+            std::wstring fileName = FileNameOfPath(path);
+            if (_wcsicmp(fileName.c_str(), L"Empty.bidule") == 0 || usedByInstalled(fileName))
+                return;
+            if (std::none_of(files.begin(), files.end(), [&](const std::wstring& x) { return SameFilePath(x, path); }))
+                files.push_back(path);
+        };
+
+        add(BiduleProfileInProfilesDir(organ.biduleProfile));
+        for (const auto& p : organ.presetProfiles)
+            add(BiduleProfileInProfilesDir(p));
+        std::wstring stem = SanitizeProfileFileStem(organ.name);
+        if (!stem.empty())
+        {
+            add(GetBiduleProfilesDirPath() + L"\\" + stem + L".bidule");
+            for (const auto& f : FindPresetBiduleProfilesByStem(stem))
+                add(f);
+        }
+        if (!organ.uniqueOrganId.empty())
+            for (const auto& f : FindPresetBiduleProfilesByStem(MakeOrganCacheId(organ.uniqueOrganId)))
+                add(f);
+        return files;
+    }
+
+    std::mutex s_removedOrganPromptMutex;
+    std::set<std::wstring> s_removedOrganPrompted;
+
+    // ----- Leftover files of uninstalled organs -----
+    // Hauptwerk does not delete an organ's settings and caches when the organ is
+    // uninstalled: every configuration (Config0..N) keeps OrganIDnnnnnn* files,
+    // the parked presets included, next to the bridge's Config_patch backups and
+    // Bidule profiles. Its saved combinations stay in OrganCombinations\OrganIDnnnnnn.
+    enum class LeftoverKind { Hauptwerk, Combinations, Bridge, Bidule };
+
+    struct LeftoverFile
+    {
+        std::wstring path;
+        std::wstring label;
+        std::wstring organKey;      // empty for Bidule profiles matched by organ name only
+        unsigned long long size = 0;
+        LeftoverKind kind = LeftoverKind::Hauptwerk;
+        bool directory = false;
+    };
+
+    std::wstring ParentDirOf(const std::wstring& path)
+    {
+        size_t sep = path.find_last_of(L"\\/");
+        return (sep == std::wstring::npos) ? std::wstring() : path.substr(0, sep);
+    }
+
+    // Config0-OrganSettings, Config1-OrganSettings, ... (one per Hauptwerk configuration).
+    std::vector<std::wstring> HauptwerkConfigDirs(const std::wstring& root, const wchar_t* suffix)
+    {
+        std::vector<std::wstring> dirs;
+        if (root.empty())
+            return dirs;
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((root + L"\\Config*" + suffix).c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE)
+            return dirs;
+        do
+        {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                dirs.push_back(root + L"\\" + fd.cFileName);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+        return dirs;
+    }
+
+    std::vector<std::pair<std::wstring, LeftoverKind>> OrganIdFileDirs()
+    {
+        std::vector<std::pair<std::wstring, LeftoverKind>> dirs;
+        for (const auto& d : HauptwerkConfigDirs(ParentDirOf(GetOrganSettingsFolderPath()), L"-OrganSettings"))
+            dirs.emplace_back(d, LeftoverKind::Hauptwerk);
+        for (const auto& d : HauptwerkConfigDirs(ParentDirOf(GetOrganCacheFolderPath()), L"-OrganCaches"))
+            dirs.emplace_back(d, LeftoverKind::Hauptwerk);
+        dirs.emplace_back(GetSettingsDirPath() + L"\\Config_patch\\Backup", LeftoverKind::Bridge);
+        return dirs;
+    }
+
+    // Organ key ("2212") of an "OrganIDnnnnnn..." file name; empty for any other file.
+    std::wstring OrganKeyOfFileName(const std::wstring& name)
+    {
+        if (_wcsnicmp(name.c_str(), L"OrganID", 7) != 0)
+            return {};
+        size_t end = 7;
+        while (end < name.size() && name[end] >= L'0' && name[end] <= L'9')
+            ++end;
+        return (end == 7) ? std::wstring() : NormalizeOrganKey(name.substr(7, end - 7));
+    }
+
+    void MeasureDirectory(const std::wstring& dir, unsigned long long& bytes, int& files)
+    {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE)
+            return;
+        do
+        {
+            std::wstring name = fd.cFileName;
+            if (name == L"." || name == L"..")
+                continue;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                MeasureDirectory(dir + L"\\" + name, bytes, files);
+            else
+            {
+                bytes += (static_cast<unsigned long long>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+                ++files;
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+
+    template <typename Pred>
+    void CollectOrganIdFiles(Pred acceptKey, std::vector<LeftoverFile>& out)
+    {
+        for (const auto& [dir, kind] : OrganIdFileDirs())
+        {
+            WIN32_FIND_DATAW fd{};
+            HANDLE h = FindFirstFileW((dir + L"\\OrganID*").c_str(), &fd);
+            if (h == INVALID_HANDLE_VALUE)
+                continue;
+            do
+            {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                    continue;
+                std::wstring name = fd.cFileName;
+                std::wstring key = OrganKeyOfFileName(name);
+                if (key.empty() || !acceptKey(key))
+                    continue;
+                LeftoverFile f;
+                f.path = dir + L"\\" + name;
+                f.label = (kind == LeftoverKind::Bridge ? std::wstring(L"Config_patch\\Backup") : FileNameOfPath(dir)) + L"\\" + name;
+                f.organKey = key;
+                f.size = (static_cast<unsigned long long>(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+                f.kind = kind;
+                out.push_back(f);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+
+        // OrganCombinations\OrganIDnnnnnn folders (combination sets of the organ).
+        const std::wstring combDir = ParentDirOf(GetOrganSettingsFolderPath()) + L"\\OrganCombinations";
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = ParentDirOf(GetOrganSettingsFolderPath()).empty() ? INVALID_HANDLE_VALUE
+                 : FindFirstFileW((combDir + L"\\OrganID*").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE)
+            return;
+        do
+        {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                continue;
+            std::wstring name = fd.cFileName;
+            std::wstring key = OrganKeyOfFileName(name);
+            if (key.empty() || name.find_first_not_of(L"0123456789", 7) != std::wstring::npos || !acceptKey(key))
+                continue;
+            LeftoverFile f;
+            f.path = combDir + L"\\" + name;
+            int count = 0;
+            MeasureDirectory(f.path, f.size, count);
+            f.label = L"OrganCombinations\\" + name + L" (" + std::to_wstring(count) + L" file(s))";
+            f.organKey = key;
+            f.kind = LeftoverKind::Combinations;
+            f.directory = true;
+            out.push_back(f);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+
+    void AddBiduleLeftover(const std::wstring& path, const std::wstring& organKey, std::vector<LeftoverFile>& out)
+    {
+        if (std::any_of(out.begin(), out.end(), [&](const LeftoverFile& f) { return SameFilePath(f.path, path); }))
+            return;
+        LeftoverFile f;
+        f.path = path;
+        f.label = FileNameOfPath(path);
+        f.organKey = organKey;
+        f.kind = LeftoverKind::Bidule;
+        WIN32_FILE_ATTRIBUTE_DATA data{};
+        if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data))
+            f.size = (static_cast<unsigned long long>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+        out.push_back(f);
+    }
+
+    std::wstring FormatLeftoverSize(unsigned long long bytes)
+    {
+        wchar_t buf[32] = {};
+        if (bytes >= 1024ull * 1024 * 1024)
+            swprintf_s(buf, L"%.1f GB", bytes / (1024.0 * 1024 * 1024));
+        else if (bytes >= 1024ull * 1024)
+            swprintf_s(buf, L"%.0f MB", bytes / (1024.0 * 1024));
+        else
+            swprintf_s(buf, L"%llu KB", (bytes + 1023) / 1024);
+        return buf;
+    }
+
+    std::wstring DescribeLeftovers(const std::vector<LeftoverFile>& files)
+    {
+        static const struct { LeftoverKind kind; const wchar_t* title; } groups[] = {
+            { LeftoverKind::Hauptwerk, L"Hauptwerk organ settings, presets and caches" },
+            { LeftoverKind::Combinations, L"Hauptwerk combinations saved for the organ" },
+            { LeftoverKind::Bridge, L"AhlbornBridge backups of the organ settings" },
+            { LeftoverKind::Bidule, L"Bidule profiles" },
+        };
+        constexpr int kMaxLines = 12;
+        std::wstring text;
+        for (const auto& g : groups)
+        {
+            unsigned long long total = 0;
+            int count = 0;
+            std::wstring lines;
+            for (const auto& f : files)
+            {
+                if (f.kind != g.kind)
+                    continue;
+                total += f.size;
+                if (++count <= kMaxLines)
+                    lines += L"    " + f.label + L"\n";
+            }
+            if (count == 0)
+                continue;
+            if (count > kMaxLines)
+                lines += L"    ... and " + std::to_wstring(count - kMaxLines) + L" more\n";
+            text += std::wstring(g.title) + L" (" + FormatLeftoverSize(total) + L"):\n" + lines + L"\n";
+        }
+        return text;
+    }
+
+    bool DeleteFileWithRetry(const std::wstring& path)
+    {
+        SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+        ULONGLONG start = GetTickCount64();
+        while (!DeleteFileW(path.c_str()))
+        {
+            DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND)
+                return true;
+            bool transient = (e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED);
+            if (!transient || GetTickCount64() - start >= 3000)
+            {
+                SetLastError(e);
+                return false;
+            }
+            Sleep(200);
+        }
+        return true;
+    }
+
+    bool DeleteDirectoryTree(const std::wstring& dir)
+    {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                std::wstring name = fd.cFileName;
+                if (name == L"." || name == L"..")
+                    continue;
+                std::wstring path = dir + L"\\" + name;
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                    DeleteDirectoryTree(path);
+                else
+                    DeleteFileWithRetry(path);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        SetFileAttributesW(dir.c_str(), FILE_ATTRIBUTE_NORMAL);
+        return RemoveDirectoryW(dir.c_str()) != 0;
+    }
+
+    // Deletes the files; returns the organ keys that still have a file on disk.
+    std::set<std::wstring> DeleteLeftovers(const std::vector<LeftoverFile>& files, size_t& failed)
+    {
+        std::set<std::wstring> keysLeft;
+        failed = 0;
+        std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+        for (const auto& f : files)
+        {
+            if (f.directory)
+                DeleteDirectoryTree(f.path);
+            else if (f.kind == LeftoverKind::Bidule)
+                DeleteBiduleProfile(f.path);
+            else
+                DeleteFileWithRetry(f.path);
+            if (GetFileAttributesW(f.path.c_str()) != INVALID_FILE_ATTRIBUTES)
+            {
+                ++failed;
+                keysLeft.insert(f.organKey);
+                printf("[OrganCleanup] Could not delete '%S' (error %lu).\n", f.path.c_str(), GetLastError());
+            }
+            else
+                printf("[OrganCleanup] Deleted '%S'.\n", f.path.c_str());
+        }
+        return keysLeft;
+    }
+
+    void EnsureOrganConfigPatchCacheLoaded()
+    {
+        if (s_organConfigPatchCacheValid)
+            return;
+        std::wstring xml, opts, sec;
+        if (TryReadSettingsXml(xml) && TryGetSection(xml, L"Options", opts) && TryGetSection(opts, L"OrganConfigPatch", sec))
+            s_cachedOrganConfigPatch = NormalizeOrganConfigPatchSection(sec);
+        s_organConfigPatchCacheValid = true;
+    }
+
+    // Forgets the presets and the Config_patch record of organs that are not installed.
+    void PurgeOrganMetadata(const std::set<std::wstring>& keys)
+    {
+        if (keys.empty())
+            return;
+        std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+        std::set<std::wstring> installedKeys;
+        for (const auto& o : LoadInstalledOrganInfos())
+            if (!o.uniqueOrganId.empty())
+                installedKeys.insert(NormalizeOrganKey(o.uniqueOrganId));
+
+        PresetMetaMap all = ParseAllPresetMeta();
+        bool presetsChanged = false;
+        for (const auto& k : keys)
+            if (!k.empty() && !installedKeys.count(k) && all.erase(k) > 0)
+                presetsChanged = true;
+
+        EnsureOrganConfigPatchCacheLoaded();
+        bool patchChanged = false;
+        for (const auto& k : keys)
+        {
+            if (k.empty() || installedKeys.count(k))
+                continue;
+            std::wstring& cache = s_cachedOrganConfigPatch;
+            size_t s = cache.find(L"<Organ id=\"" + k + L"\"");
+            if (s == std::wstring::npos)
+                continue;
+            size_t lineStart = cache.rfind(L'\n', s);
+            lineStart = (lineStart == std::wstring::npos) ? 0 : lineStart + 1;
+            size_t lineEnd = cache.find(L'\n', s);
+            lineEnd = (lineEnd == std::wstring::npos) ? cache.size() : lineEnd + 1;
+            cache.erase(lineStart, lineEnd - lineStart);
+            patchChanged = true;
+        }
+
+        if (presetsChanged || patchChanged)
+            printf("[OrganCleanup] Settings entries removed for %zu uninstalled organ(s).\n", keys.size());
+        if (presetsChanged)
+            SerializeAndPersistPresetMeta(all);
+        else if (patchChanged)
+            RefreshSettingsFile();
+    }
+
+    void PromptRemovedOrganFiles(const OrganBiduleEntry& organ, const std::vector<OrganBiduleEntry>& installed)
+    {
+        std::thread([organ, installed]() {
+            Sleep(1500);
+            while (g_isLoadingOrgan.load())
+                Sleep(500);
+            if (!IsOrganDefinitionRemoved(organ.name))
+                return;
+
+            // The OrganID files are only taken when no installed organ has the same id.
+            std::wstring key = organ.uniqueOrganId.empty() ? std::wstring() : NormalizeOrganKey(organ.uniqueOrganId);
+            if (!key.empty() && std::any_of(installed.begin(), installed.end(), [&](const OrganBiduleEntry& c) {
+                    return !c.uniqueOrganId.empty() && NormalizeOrganKey(c.uniqueOrganId) == key; }))
+                key.clear();
+
+            std::vector<LeftoverFile> files;
+            std::set<std::wstring> keys;
+            if (!key.empty())
+            {
+                keys.insert(key);
+                CollectOrganIdFiles([&](const std::wstring& k) { return k == key; }, files);
+            }
+            for (const auto& f : CollectRemovedOrganBiduleFiles(organ, installed))
+                AddBiduleLeftover(f, key, files);
+
+            if (files.empty())
+            {
+                printf("[OrganCleanup] Organ '%S' uninstalled: no files left.\n", organ.name.c_str());
+                PurgeOrganMetadata(keys);
+                return;
+            }
+
+            const std::wstring label = organ.displayName.empty() ? organ.name : organ.displayName;
+            std::wstring msg = L"The organ '" + label + L"' has been uninstalled from Hauptwerk.\n"
+                               L"These files of the organ are still on disk:\n\n" + DescribeLeftovers(files) +
+                               L"Yes: delete all these files, with the organ's presets, Bidule backups and remembered gains.\n"
+                               L"No: keep them; if the organ is installed again, its settings, presets and Bidule profiles are used again.";
+
+            printf("[OrganCleanup] Organ '%S' uninstalled: %zu file(s) left, asking whether to delete them.\n",
+                   organ.name.c_str(), files.size());
+            const wchar_t* title = L"AhlbornBridge - Organ uninstalled";
+            int answer = MessageBoxW(nullptr, msg.c_str(), title,
+                                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND);
+            if (answer != IDYES)
+            {
+                printf("[OrganCleanup] Organ '%S': files kept.\n", organ.name.c_str());
+                return;
+            }
+            if (!IsOrganDefinitionRemoved(organ.name))
+            {
+                printf("[OrganCleanup] Organ '%S' was installed again; files kept.\n", organ.name.c_str());
+                return;
+            }
+
+            size_t failed = 0;
+            std::set<std::wstring> keysLeft = DeleteLeftovers(files, failed);
+            for (const auto& k : keysLeft)
+                keys.erase(k);
+            PurgeOrganMetadata(keys);
+            printf("[OrganCleanup] Organ '%S': %zu of %zu file(s) deleted.\n", organ.name.c_str(), files.size() - failed, files.size());
+            if (failed > 0)
+                MessageBoxW(nullptr, L"Some files could not be deleted (in use?).\n"
+                                     L"Close Hauptwerk and Bidule, then use 'Clean up uninstalled organs' in the tray menu.",
+                            title, MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+        }).detach();
+    }
+
+    void CheckRemovedOrganBiduleProfiles(const std::wstring& previousFragment, const std::wstring& currentFragment)
+    {
+        std::vector<OrganBiduleEntry> known = ParseOrganBiduleEntries(previousFragment);
+        {
+            std::wstring xml, section;
+            if (TryReadSettingsXml(xml) && TryGetSection(xml, L"InstalledOrgans", section))
+            {
+                for (const auto& e : ParseOrganBiduleEntries(section))
+                {
+                    auto it = std::find_if(known.begin(), known.end(),
+                                           [&](const OrganBiduleEntry& k) { return k.key == e.key; });
+                    if (it == known.end())
+                    {
+                        known.push_back(e);
+                        continue;
+                    }
+                    if (it->biduleProfile.empty())
+                        it->biduleProfile = e.biduleProfile;
+                    it->presetProfiles.insert(it->presetProfiles.end(), e.presetProfiles.begin(), e.presetProfiles.end());
+                }
+            }
+        }
+
+        std::vector<OrganBiduleEntry> installed = ParseOrganBiduleEntries(currentFragment);
+        {
+            // A reinstalled organ may be asked about again if it is removed later.
+            std::lock_guard<std::mutex> lock(s_removedOrganPromptMutex);
+            for (const auto& c : installed)
+                s_removedOrganPrompted.erase(c.key);
+        }
+
+        for (const auto& e : known)
+        {
+            bool stillInstalled = std::any_of(installed.begin(), installed.end(), [&](const OrganBiduleEntry& c) {
+                if (!e.uniqueOrganId.empty() && !c.uniqueOrganId.empty() &&
+                    NormalizeOrganKey(c.uniqueOrganId) == NormalizeOrganKey(e.uniqueOrganId))
+                    return true;
+                return _wcsicmp(c.name.c_str(), e.name.c_str()) == 0;
+            });
+            if (stillInstalled || !IsOrganDefinitionRemoved(e.name))
+                continue;
+            {
+                std::lock_guard<std::mutex> lock(s_removedOrganPromptMutex);
+                if (!s_removedOrganPrompted.insert(e.key).second)
+                    continue;
+            }
+            printf("[OrganCleanup] Organ '%S' is no longer installed; checking its leftover files.\n", e.name.c_str());
+            PromptRemovedOrganFiles(e, installed);
+        }
+    }
+
+    // First "<organ name> (PresetNN).bidule" kept from a previous install (file name only).
+    std::wstring FindReusableBiduleProfile(const std::wstring& organName)
+    {
+        std::vector<std::wstring> files = FindPresetBiduleProfilesByStem(SanitizeProfileFileStem(organName));
+        if (files.empty())
+            return {};
+        std::sort(files.begin(), files.end(), [](const std::wstring& a, const std::wstring& b) {
+            return _wcsicmp(a.c_str(), b.c_str()) < 0;
+        });
+        return FileNameOfPath(files.front());
+    }
+}
+
+static std::wstring ReadFileAsWideString(const std::wstring& path);
+
+void CleanUpUninstalledOrganFiles(HWND owner)
+{
+    const wchar_t* title = L"AhlbornBridge - Clean up uninstalled organs";
+    if (g_isLoadingOrgan.load())
+    {
+        MessageBoxW(owner, L"An organ is loading. Try again when it has finished.", title, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    // Every organ definition must be known with its id, otherwise the files of an
+    // installed organ could be taken for leftovers.
+    int definitions = -1;
+    const std::wstring defDir = OrganDefinitionsDirPath();
+    if (!defDir.empty())
+    {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((defDir + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            constexpr wchar_t kSuffix[] = L".Organ_Hauptwerk_xml";
+            constexpr size_t kSuffixLen = (sizeof(kSuffix) / sizeof(wchar_t)) - 1;
+            definitions = 0;
+            do
+            {
+                std::wstring name = fd.cFileName;
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && name.size() > kSuffixLen &&
+                    name.compare(name.size() - kSuffixLen, kSuffixLen, kSuffix) == 0)
+                    ++definitions;
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    std::vector<InstalledOrganInfo> organs = LoadInstalledOrganInfos();
+    bool complete = definitions >= 0 && definitions == static_cast<int>(organs.size()) &&
+                    std::all_of(organs.begin(), organs.end(), [](const InstalledOrganInfo& o) { return !o.uniqueOrganId.empty(); });
+    if (!complete)
+    {
+        printf("[OrganCleanup] Installed organs not verified (definitions=%d, organs=%zu); nothing deleted.\n",
+               definitions, organs.size());
+        MessageBoxW(owner, L"The installed organs could not be verified (OrganDefinitions folder not reachable, "
+                           L"organ list being updated, or an organ without id).\n\nNothing was deleted. Try again in a few seconds.",
+                    title, MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    auto lower = [](std::wstring s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+        return s;
+    };
+    std::set<std::wstring> installedKeys;
+    std::set<std::wstring> installedStems;
+    for (const auto& o : organs)
+    {
+        installedKeys.insert(NormalizeOrganKey(o.uniqueOrganId));
+        for (const auto& stem : { SanitizeProfileFileStem(o.name), SanitizeProfileFileStem(o.displayName), MakeOrganCacheId(o.uniqueOrganId) })
+            if (!stem.empty())
+                installedStems.insert(lower(stem));
+    }
+    auto notInstalled = [&](const std::wstring& k) { return !k.empty() && !installedKeys.count(k); };
+
+    // Custom organs (CustomOrganDefinitions) have their own ids and Hauptwerk files.
+    const std::wstring userRoot = ParentDirOf(GetOrganSettingsFolderPath());
+    if (!userRoot.empty())
+    {
+        const std::wstring customDir = userRoot + L"\\CustomOrganDefinitions";
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((customDir + L"\\*.CustomOrgan_Hauptwerk_xml").c_str(), &fd);
+        bool unreadable = false;
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                    continue;
+                const std::wstring text = ReadFileAsWideString(customDir + L"\\" + fd.cFileName);
+                const std::wstring tag = L"UniqueOrganID>";
+                bool found = false;
+                size_t p = 0;
+                while ((p = text.find(tag, p)) != std::wstring::npos)
+                {
+                    p += tag.size();
+                    size_t e = p;
+                    while (e < text.size() && text[e] >= L'0' && text[e] <= L'9')
+                        ++e;
+                    if (e > p)
+                    {
+                        installedKeys.insert(NormalizeOrganKey(text.substr(p, e - p)));
+                        found = true;
+                    }
+                }
+                if (!found)
+                {
+                    unreadable = true;
+                    printf("[OrganCleanup] Custom organ '%S': id not found.\n", fd.cFileName);
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        if (unreadable)
+        {
+            MessageBoxW(owner, L"A custom organ definition could not be read.\n\nNothing was deleted.", title, MB_OK | MB_ICONWARNING);
+            return;
+        }
+    }
+
+    std::vector<LeftoverFile> files;
+    CollectOrganIdFiles(notInstalled, files);
+    std::set<std::wstring> keys;
+    for (const auto& f : files)
+        keys.insert(f.organKey);
+    {
+        std::lock_guard<std::recursive_mutex> lock(PresetOpMutex());
+        for (const auto& entry : ParseAllPresetMeta())
+            if (notInstalled(entry.first))
+                keys.insert(entry.first);
+        EnsureOrganConfigPatchCacheLoaded();
+        const std::wstring idAttr = L"<Organ id=\"";
+        size_t p = 0;
+        while ((p = s_cachedOrganConfigPatch.find(idAttr, p)) != std::wstring::npos)
+        {
+            p += idAttr.size();
+            size_t e = s_cachedOrganConfigPatch.find(L'"', p);
+            if (e == std::wstring::npos)
+                break;
+            std::wstring k = NormalizeOrganKey(s_cachedOrganConfigPatch.substr(p, e - p));
+            if (notInstalled(k))
+                keys.insert(k);
+        }
+    }
+
+    // "<stem> (PresetNN).bidule" profiles whose stem is no installed organ and that
+    // no installed organ uses.
+    {
+        std::vector<OrganBiduleEntry> installedEntries = ParseOrganBiduleEntries(s_cachedInstalledOrgans);
+        std::set<std::wstring> usedProfiles;
+        for (const auto& c : installedEntries)
+        {
+            if (!c.biduleProfile.empty())
+                usedProfiles.insert(lower(FileNameOfPath(c.biduleProfile)));
+            for (const auto& pp : c.presetProfiles)
+                usedProfiles.insert(lower(FileNameOfPath(pp)));
+        }
+        const std::wstring dir = GetBiduleProfilesDirPath();
+        const std::wstring marker = L" (Preset";
+        const std::wstring suffix = L").bidule";
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((dir + L"\\*" + marker + L"*" + suffix).c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            do
+            {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                    continue;
+                std::wstring name = fd.cFileName;
+                size_t m = name.rfind(marker);
+                if (m == std::wstring::npos || m == 0 || name.size() <= suffix.size() ||
+                    _wcsicmp(name.c_str() + name.size() - suffix.size(), suffix.c_str()) != 0)
+                    continue;
+                size_t digitsStart = m + marker.size();
+                size_t digitsEnd = name.size() - suffix.size();
+                if (digitsEnd <= digitsStart ||
+                    name.substr(digitsStart, digitsEnd - digitsStart).find_first_not_of(L"0123456789") != std::wstring::npos)
+                    continue;
+                std::wstring stem = name.substr(0, m);
+                std::wstring path = dir + L"\\" + name;
+                if (installedStems.count(lower(stem)) || usedProfiles.count(lower(name)) || IsDefaultBiduleProfilePath(path))
+                    continue;
+                std::wstring key = OrganKeyOfFileName(stem);
+                if (!key.empty() && !notInstalled(key))
+                    continue;
+                AddBiduleLeftover(path, key, files);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    keys.erase(std::wstring());
+
+    if (files.empty())
+    {
+        PurgeOrganMetadata(keys);
+        printf("[OrganCleanup] No files of uninstalled organs found (%zu stale settings entr%s removed).\n",
+               keys.size(), keys.size() == 1 ? "y" : "ies");
+        MessageBoxW(owner, keys.empty() ? L"No files of uninstalled organs were found."
+                                        : L"No files of uninstalled organs were found.\nTheir leftover entries in the settings have been removed.",
+                    title, MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    unsigned long long total = 0;
+    for (const auto& f : files)
+        total += f.size;
+    std::wstring msg = L"These files belong to organs that are no longer installed in Hauptwerk:\n\n" + DescribeLeftovers(files) +
+                       L"Delete them all (" + FormatLeftoverSize(total) + L")?\n"
+                       L"The organs' presets, Bidule backups and remembered gains are removed too.";
+    printf("[OrganCleanup] %zu leftover file(s) of uninstalled organs found, asking whether to delete them.\n", files.size());
+    if (MessageBoxW(owner, msg.c_str(), title, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+    {
+        printf("[OrganCleanup] Leftover files kept.\n");
+        return;
+    }
+
+    size_t failed = 0;
+    for (const auto& k : DeleteLeftovers(files, failed))
+        keys.erase(k);
+    PurgeOrganMetadata(keys);
+    printf("[OrganCleanup] %zu of %zu leftover file(s) deleted.\n", files.size() - failed, files.size());
+    if (failed > 0)
+        MessageBoxW(owner, (std::to_wstring(failed) + L" file(s) could not be deleted (in use?).\n"
+                            L"Close Hauptwerk and Bidule, then try again.").c_str(), title, MB_OK | MB_ICONWARNING);
+    else
+        MessageBoxW(owner, (std::to_wstring(files.size()) + L" file(s) deleted.").c_str(), title, MB_OK | MB_ICONINFORMATION);
 }
 
 bool DeleteCachePresetBiduleProfile(const std::wstring& uniqueOrganId, int presetNumber)
@@ -8858,8 +9818,10 @@ static bool UpsertOrganConfigPatchRecord(const std::wstring& organKey, const std
     return true;
 }
 
-bool EnsureOrganSysFunctionSwitchInputs(const std::wstring& uniqueOrganId)
+static bool PatchOrganSysFunctionSwitchInputs(const std::wstring& uniqueOrganId, bool dryRun, bool* pending)
 {
+    if (pending)
+        *pending = false;
     if (uniqueOrganId.empty())
         return false;
 
@@ -8989,7 +9951,15 @@ bool EnsureOrganSysFunctionSwitchInputs(const std::wstring& uniqueOrganId)
     std::wstring configXml = ReadFileAsWideString(configPath);
     if (configXml.empty())
     {
-        printf("[EnsureSysFunction] Could not read %S\n", configPath.c_str());
+        // Hauptwerk creates the settings file only when the organ is first loaded.
+        if (dryRun)
+        {
+            if (pending)
+                *pending = true;
+            printf("[EnsureSysFunction] %S not created yet: patch pending.\n", organFilename);
+        }
+        else
+            printf("[EnsureSysFunction] Could not read %S\n", configPath.c_str());
         return false;
     }
 
@@ -9010,6 +9980,14 @@ bool EnsureOrganSysFunctionSwitchInputs(const std::wstring& uniqueOrganId)
     }
     if (!anyList)
         return false;
+
+    if (dryRun)
+    {
+        if (pending)
+            *pending = (changed > 0);
+        printf("[EnsureSysFunction] Check %S: %zu node(s) to patch.\n", organFilename, changed);
+        return true;
+    }
 
     if (changed > 0)
     {
@@ -9053,4 +10031,16 @@ bool EnsureOrganSysFunctionSwitchInputs(const std::wstring& uniqueOrganId)
             RefreshSettingsFile();
     }
     return true;
+}
+
+bool EnsureOrganSysFunctionSwitchInputs(const std::wstring& uniqueOrganId)
+{
+    return PatchOrganSysFunctionSwitchInputs(uniqueOrganId, false, nullptr);
+}
+
+bool IsOrganSysFunctionPatchPending(const std::wstring& uniqueOrganId)
+{
+    bool pending = false;
+    PatchOrganSysFunctionSwitchInputs(uniqueOrganId, true, &pending);
+    return pending;
 }
